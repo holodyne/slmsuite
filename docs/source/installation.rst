@@ -91,6 +91,11 @@ the user can install selectively.
     - `pyglet <https://pyglet.org/>`_
     - `hidapi <https://pypi.org/project/hidapi/>`_ and
       `pyyaml <https://pypi.org/project/PyYAML/>`_, for Texas Instruments PLMs
+    - :class:`~slmsuite.hardware.slms.microstar.MicrostarSLM` requires the
+      `CAS Microstar <https://www.casmicrostar.com/en/>`_ SDK 2.2 for 64-bit Windows.
+      Keep ``SDKDLL.dll`` and its dependencies together. Pass their directory as
+      ``sdk_dir`` or set ``MICROSTAR_SDK_DIR``. Configure the SLM as an extended
+      display at its native resolution and use ``MicrostarSLM.info()`` to find its number.
     - Other SLMs are loaded via their vendor's SDK or .dll.
 - Image saving ``pip install -e ".[images]"``
     - For most images and videos, `imageio <https://imageio.readthedocs.io/en/stable/>`_
