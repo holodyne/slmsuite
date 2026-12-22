@@ -102,7 +102,6 @@ class SegmentedSLM(SLM):
 
         # Instantiate the superclass, sharing the parent's backend and phase conventions.
         self._gamma_sign = parent._gamma_sign
-        self._gamma_amplitude = None
         super().__init__(
             (extent[1], extent[3]),
             bitdepth=parent.bitdepth,
@@ -140,17 +139,6 @@ class SegmentedSLM(SLM):
     @lut.setter
     def lut(self, lut):
         self._lut = lut
-
-    @property
-    def gamma_amplitude(self):
-        """Amplitude of each level of this segment, falling back to the parent's when unset."""
-        return (
-            self.parent.gamma_amplitude if self._gamma_amplitude is None else self._gamma_amplitude
-        )
-
-    @gamma_amplitude.setter
-    def gamma_amplitude(self, gamma_amplitude):
-        self._gamma_amplitude = gamma_amplitude
 
     @property
     def pixel(self):

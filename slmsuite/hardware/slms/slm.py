@@ -135,9 +135,6 @@ class SLM(_Common, ABC):
     gamma : numpy.ndarray OR cupy.ndarray OR None
         Measured phase response, in units of :math:`2\pi`, resampled onto every one of the
         :attr:`bitresolution` grayscale levels. Set by :meth:`set_gamma`.
-    gamma_amplitude : array_like OR None
-        Amplitude which each of the :attr:`bitresolution` grayscale levels imparts,
-        beside its phase. If ``None`` (the default), every level has unit amplitude.
     lut : numpy.ndarray OR cupy.ndarray OR None
         Lookup table mapping phase onto the grayscale level which realizes it, inverted
         from :attr:`gamma` by :meth:`set_gamma`. If ``None`` (the default), the private
@@ -172,7 +169,6 @@ class SLM(_Common, ABC):
         "phase_scaling",
         "aperture",
         "pixel",
-        "gamma_amplitude",
         "_source_radius",
         "phase_correct",
         "settle",
@@ -183,7 +179,6 @@ class SLM(_Common, ABC):
         "display",
     ]
     _gamma_sign = -1  # Increasing grayscale decreases phase delay; +1 for the reverse.
-    gamma_amplitude = None
 
     @abstractmethod
     def __init__(
@@ -439,11 +434,6 @@ class SLM(_Common, ABC):
         pixel = data.get("pixel", None)
         if isinstance(pixel, dict):
             self.pixel = pixel
-
-        # None is written to .h5 as a bool.
-        gamma_amplitude = data.get("gamma_amplitude", None)
-        if gamma_amplitude is not None and not isinstance(gamma_amplitude, (bool, np.bool_)):
-            self.gamma_amplitude = np.array(gamma_amplitude, dtype=float)
 
         # A None radius (derived from the aperture) is written to .h5 as a bool.
         source_radius = data.get("_source_radius", None)
@@ -1000,17 +990,6 @@ class SLM(_Common, ABC):
                 -2 * np.pi / (self.bitresolution * self.phase_scaling)
             )
         return xp.mod(realized, 2 * np.pi).astype(xp.float32)
-
-    def _gray2field(self, gray):
-        """
-        The complex field which each grayscale level in ``gray`` imparts: the phase of
-        :meth:`_gray2phase`, with the amplitude of :attr:`gamma_amplitude` if there is one.
-        """
-        xp = self.xp
-        field = xp.exp(1j * self._gray2phase(gray))
-        if self.gamma_amplitude is not None:
-            field = field * xp.asarray(self.gamma_amplitude, dtype=xp.float32)[gray]
-        return field
 
     def get_realized_phase(self, phase=None):
         r"""
@@ -2296,8 +2275,7 @@ class SLM(_Common, ABC):
 
         The phase is quantized as :meth:`get_realized_phase` does, projected onto the
         plane wave leaving toward ``kxy``, and weighted by the :attr:`pixel`'s element
-        pattern. Without a :attr:`pixel`, the loss is that of quantization alone. Levels
-        with a :attr:`gamma_amplitude` contribute by that amplitude.
+        pattern. Without a :attr:`pixel`, the loss is that of quantization alone.
 
         Parameters
         ----------
@@ -2326,7 +2304,7 @@ class SLM(_Common, ABC):
         power = self._get_source_amplitude() ** 2
 
         # The field left once the correction has canceled the aberration it measured.
-        field = power * self._gray2field(gray) * xp.exp(-1j * correction)
+        field = power * xp.exp(1j * (self._gray2phase(gray) - correction))
         field = (field / xp.sum(power)).astype(xp.complex64)
 
         # The grid is separable, so every plane wave is a product of two 1D phasors.
