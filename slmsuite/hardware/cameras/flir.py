@@ -539,6 +539,26 @@ class FLIR(Camera):
 
         return properties if not verbose else None
 
+    def set_trigger_overlap(self, on=False):
+        """
+        Set whether a trigger may start an exposure while the previous frame reads out
+        (``TriggerOverlap``), for the highest frame rate under an external trigger.
+
+        Caution
+        ~~~~~~~
+        Keep the trigger a few percent below ``cam.AcquisitionResultingFrameRate``.
+        Overlapped triggers at that limit can stop the camera from delivering frames
+        until it is reset (``cam.DeviceReset``).
+
+        Parameters
+        ----------
+        on : bool
+            Whether to allow the overlap.
+        """
+        self.cam.TriggerOverlap.SetValue(
+            PySpin.TriggerOverlap_ReadOut if on else PySpin.TriggerOverlap_Off
+        )
+
     def _get_exposure_hw(self):
         """See :meth:`.Camera._get_exposure_hw`."""
         return float(self.cam.ExposureTime.GetValue()) / 1e6
@@ -695,3 +715,11 @@ class FLIR(Camera):
 
         except PySpin.SpinnakerException as ex:
             raise RuntimeError(f"Camera acquisition failed: {ex}") from ex
+
+    def flush(self, timeout_s=1):
+        """
+        See :meth:`.Camera.flush`. A software-triggered camera exposes each frame on
+        request, so it has no stale frames to flush.
+        """
+        if not self._trigger_is_software:
+            super().flush(timeout_s=timeout_s)
