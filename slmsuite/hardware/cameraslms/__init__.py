@@ -18,6 +18,7 @@ from slmsuite.hardware.cameras.simulated import SimulatedCamera
 # Import calibrations (separated into different files for readability).
 from slmsuite.hardware.cameraslms._farfield import _FarfieldCalibration
 from slmsuite.hardware.cameraslms._fourier import _FourierCalibration
+from slmsuite.hardware.cameraslms._nearfield import _NearfieldCalibration
 from slmsuite.hardware.cameraslms._pixel import _PixelCalibration
 from slmsuite.hardware.cameraslms._settle import _SettleCalibration
 from slmsuite.hardware.cameraslms._wavefront import _WavefrontCalibration
@@ -182,21 +183,336 @@ class CameraSLM(_Loggable):
 
         return axs
 
+    ### Calibration Helpers ###
 
-class NearfieldSLM(CameraSLM):
+    def name_calibration(self, calibration_type):
+        """
+        Creates ``"{self.name}-{calibration_type}-calibration"``.
+
+        Parameters
+        ----------
+        calibration_type : str
+            The type of calibration to save. See :attr:`calibrations` for supported
+            options.
+
+        Returns
+        -------
+        name : str
+            The generated name.
+        """
+        return f"{self.name}-{calibration_type}-calibration"
+
+    def write_calibration(self, calibration_type, path, name):
+        """Backwards-compatibility alias for :meth:`save_calibration()`."""
+        warnings.warn(
+            "The backwards-compatible alias FourierSLM.write_calibration will be deprecated "
+            "in favor of FourierSLM.save_calibration in a future release."
+        )
+        self.save_calibration(calibration_type, path, name)
+
+    # Raw image stacks dominate the file size and only serve reprocessing in-session.
+    _CALIBRATION_UNSAVED = ("efficiency_raw", "background_raw")
+
+    def save_calibration(self, calibration_type, path=".", name=None):
+        """
+        Saves the calibration to a file like ``"path/name_id.h5"``.
+        Raw image stacks are omitted; the processed results are saved.
+
+        Parameters
+        ----------
+        calibration_type : str
+            The type of calibration to save. See :attr:`calibrations` for supported
+            options. Works for any key of :attr:`calibrations`.
+        path : str
+            Path to directory to save in. Default is current directory.
+        name : str OR None
+            Name of the save file. If ``None``, will use :meth:`name_calibration`.
+
+        Returns
+        -------
+        str
+            The file path that the calibration was saved to.
+        """
+        if calibration_type not in self.calibrations:
+            raise ValueError(
+                f"Could not find calibration '{calibration_type}' in calibrations. Options:\n"
+                + str(list(self.calibrations.keys()))
+            )
+
+        if name is None:
+            name = self.name_calibration(calibration_type)
+        file_path = generate_path(path, name, extension="h5")
+        save_h5(
+            file_path,
+            {
+                key: value
+                for (key, value) in self.calibrations[calibration_type].items()
+                if key not in self._CALIBRATION_UNSAVED
+            },
+        )
+
+        self.logger.info("Saved '%s' calibration to '%s'.", calibration_type, file_path)
+
+        return file_path
+
+    def read_calibration(self, calibration_type, file_path=None):
+        """Backwards-compatibility alias for :meth:`load_calibration()`."""
+        warnings.warn(
+            "The backwards-compatible alias FourierSLM.read_calibration will be deprecated "
+            "in favor of FourierSLM.load_calibration in a future release."
+        )
+        self.load_calibration(calibration_type, file_path)
+
+    def load_calibration(self, calibration_type, file_path=None):
+        """
+        Loads the calibration from a file.
+
+        Parameters
+        ----------
+        calibration_type : str
+            The type of calibration to load. See :attr:`calibrations` for supported
+            options.
+        file_path : str OR None
+            Full path to the calibration file. If ``None``, will
+            search the current directory for a file with a name like
+            the one returned by :meth:`name_calibration`.
+
+        Returns
+        -------
+        str
+            The file path that the calibration was loaded from.
+
+        Raises
+        ------
+        FileNotFoundError
+            If a file is not found.
+        """
+        if file_path is None:
+            path = os.path.abspath(".")
+
+            if len(calibration_type) > 4 and calibration_type[-3:] == ".h5":
+                file_path = calibration_type
+                split = file_path.split("-")
+                if len(split) > 3 and "calibration_" in split[-1]:
+                    calibration_type = split[-2]
+                else:
+                    raise ValueError(f"Could not parse calibration type from '{file_path}'.")
+            else:
+                name = self.name_calibration(calibration_type)
+                file_path = latest_path(path, name, extension="h5")
+
+            if file_path is None:
+                raise FileNotFoundError(
+                    f"Unable to find a calibration file like\n{os.path.join(path, name)}"
+                )
+
+        self.calibrations[calibration_type] = cal = load_h5(file_path)
+        self.logger.info("Loaded '%s' calibration from '%s'.", calibration_type, file_path)
+        cal_ver = cal.get("__version__", "an unknown version")
+
+        if cal_ver != __version__:
+            self.logger.warning(
+                "You are using slmsuite %s, but the calibration in '%s' was created in %s.",
+                __version__,
+                file_path,
+                cal_ver,
+            )
+
+        # Every calibration is wavelength specific, so flag a retuned source.
+        cal_wav_um = cal.get("__meta__", {}).get("slm", {}).get("wav_um", None)
+        if cal_wav_um is not None and not np.isclose(cal_wav_um, self.slm.wav_um):
+            self.logger.warning(
+                "The '%s' calibration was taken at %s um, but this SLM is set to %s um.",
+                calibration_type,
+                cal_wav_um,
+                self.slm.wav_um,
+            )
+
+        return file_path
+
+    def _get_calibration_metadata(self):
+        return self.pickle(attributes=False, metadata=True)  # Pickle without heavy data.
+
+    def _get_calibration_frame(self, key):
+        """
+        The camera frame --- ``(woi, shape)`` --- that calibration ``key`` was taken in,
+        or ``None`` if the calibration does not record it.
+
+        ``woi`` fixes the window's offset on the sensor and ``shape`` the delivered image
+        size, so together they detect any change of WOI, binning, or orientation.
+        """
+        try:
+            cam = self.calibrations[key]["__meta__"]["cam"]
+            return (
+                tuple(int(v) for v in np.ravel(cam["woi"])),
+                tuple(int(v) for v in np.ravel(cam["shape"])),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _check_calibration_frame(self, key, raise_error=False):
+        """
+        Checks that the camera still delivers images in the frame that calibration
+        ``key`` was taken in.
+
+        Unlike the Fourier calibration --- which is stored against the raw sensor and so
+        survives a :meth:`~slmsuite.hardware.cameras.camera.Camera.set_woi()` --- several
+        calibrations hold camera-image quantities (positions in ``"ij"``, or whole
+        frames). Those silently mean something else once the window, binning, or
+        orientation changes.
+
+        Parameters
+        ----------
+        key : str
+            Key into :attr:`calibrations`.
+        raise_error : bool
+            Whether a mismatch raises :exc:`RuntimeError` instead of warning. Use for
+            calibrations holding whole frames, where the shapes must agree.
+
+        Returns
+        -------
+        bool
+            Whether the frame still matches (also ``True`` when unknown).
+        """
+        recorded = self._get_calibration_frame(key)
+        if recorded is None:
+            return True
+
+        current = (
+            tuple(int(v) for v in self.cam.woi),
+            tuple(int(v) for v in self.cam.shape),
+        )
+        if recorded == current:
+            return True
+
+        message = (
+            f"The '{key}' calibration was taken with the camera window {recorded[0]} delivering shape "
+            f"{recorded[1]}, but the camera now uses window {current[0]} delivering shape {current[1]}. This calibration "
+            "is stated in camera image coordinates and does not follow the window; "
+            "restore the window or re-run the calibration."
+        )
+
+        if raise_error:
+            raise RuntimeError(message)
+
+        self.logger.warning(message)
+        return False
+
+    @staticmethod
+    def _load_hardware(file_path, gpu=None):
+        """
+        Rebuilds the SLM and the camera of a saved system as simulations, from the
+        metadata of an :mod:`slmsuite` file.
+
+        Parameters
+        ----------
+        file_path : str
+            Path to the ``.h5`` file to read.
+        gpu : bool OR None
+            See :meth:`~slmsuite.hardware.slms.slm.SLM.__init__`.
+
+        Returns
+        -------
+        (dict, SimulatedCamera, SimulatedSLM)
+            The data of the file, and the hardware which its ``"__meta__"`` describes.
+            Neither has yet restored its pickled state.
+
+        Raises
+        ------
+        ValueError
+            If the file lacks the metadata of a camera and an SLM.
+        """
+        # Read in the file.
+        data = load_h5(file_path)
+
+        # Check to see if it has the information we need.
+        if "__meta__" not in data:
+            raise ValueError(f"Cannot interpret file {file_path} without field '__meta__'. ")
+        for field in ("cam", "slm"):
+            if field not in data["__meta__"]:
+                raise ValueError(
+                    f"Cannot interpret file {file_path} without metadata field '{field}'. "
+                )
+        cam_data = data["__meta__"]["cam"]
+        slm_data = data["__meta__"]["slm"]
+        pupil = cam_data.get("pupil", None)
+
+        # Create the SLM and Camera objects. Every calibration is wavelength specific,
+        # so the wavelengths matter as much as the shapes.
+        slm = SimulatedSLM(
+            resolution=np.flip(slm_data["shape"]),
+            pitch_um=slm_data["pitch_um"],
+            bitdepth=slm_data["bitdepth"],
+            wav_um=slm_data["wav_um"],
+            wav_design_um=slm_data["wav_design_um"],
+            source=slm_data.get("source", None),
+            name=slm_data["name"],
+            gpu=gpu,
+        )
+        cam = SimulatedCamera(
+            slm=slm,
+            resolution=np.flip(cam_data["shape"]),
+            bitdepth=cam_data["bitdepth"],
+            pitch_um=cam_data["pitch_um"],
+            averaging=cam_data.get("averaging", None),
+            hdr=cam_data.get("hdr", None),
+            name=cam_data["name"],
+            plane=cam_data.get("plane", "farfield"),
+            pupil=None if isinstance(pupil, (bool, np.bool_, type(None))) else float(pupil),
+        )
+
+        return (data, cam, slm)
+
+
+class NearfieldSLM(CameraSLM, _NearfieldCalibration):
     """
-    **(NotImplemented)** Class for an SLM which is not nearly in the Fourier domain of a camera.
+    Class for an SLM which a camera images.
 
-    Parameters
+    Attributes
     ----------
-    mag : number OR None
-        Magnification between the plane where the SLM image is created
-        and the camera sensor plane.
+    calibrations : dict
+        ``"nearfield"`` : dict
+            The affine transformation that maps between SLM pixel indices ``(x, y)`` and
+            the camera pixel space, in raw sensor coordinates. See
+            :meth:`~slmsuite.hardware.cameraslms.NearfieldSLM.nearfield_calibrate()`.
     """
+
+    _pickle_data: ClassVar[list] = ["calibrations"]
 
     def __init__(self, *args, **kwargs):
         """See :meth:`CameraSLM.__init__`."""
         super().__init__(*args, **kwargs)
+
+    @classmethod
+    def load(cls, file_path, gpu=None):
+        """
+        Rebuilds a system as a simulation from a file written by
+        :meth:`save()` or :meth:`save_calibration()`, without the hardware present. A
+        file saved from a simulation returns its camera as it was placed; one saved
+        from hardware carries the nearfield calibration, but not the camera's place on
+        the SLM or the aperture of its imaging system.
+
+        Parameters
+        ----------
+        file_path : str
+            Path to the ``.h5`` file to read.
+        gpu : bool OR None
+            See :meth:`~slmsuite.hardware.slms.slm.SLM.__init__`.
+
+        Returns
+        -------
+        NearfieldSLM
+        """
+        (data, cam, slm) = cls._load_hardware(file_path, gpu)
+        meta = data["__meta__"]
+        cam._unpickle({k: v for (k, v) in meta["cam"].items() if k not in ("woi", "binning")})
+
+        ns = cls(cam, slm, mag=meta["mag"])
+        ns.name = meta["name"]
+        ns.calibrations = meta.get("calibrations", {})
+        slm._unpickle(meta["slm"])
+
+        return ns
 
 
 # Make full class including all calibrations (separated into different files for readability).
@@ -294,6 +610,17 @@ class FourierSLM(
 
         # Size of the calibration point window relative to the spot radius.
         self._wavefront_calibration_window_multiplier = 4
+
+    def load_calibration(self, calibration_type, file_path=None):
+        """
+        See :meth:`CameraSLM.load_calibration`. A ``"pixel"`` calibration also restores
+        the measured phase response, as the SLM applies it on every write.
+        """
+        file_path = super().load_calibration(calibration_type, file_path)
+        if calibration_type == "pixel":
+            self._pixel_calibration_apply_gamma()
+
+        return file_path
 
     def simulate(self, reference=None, background=None, settle=False, source=None, gpu=None):
         r"""
@@ -447,6 +774,7 @@ class FourierSLM(
         # Quantize through the same lookup table that the hardware does.
         if gamma is not None:
             slm_sim.set_gamma(gamma)
+        slm_sim.gamma_amplitude = copy.copy(self.slm.gamma_amplitude)
 
         # The aperture defines the working grid, the Zernike scaling, and the region of
         # the source in use. Both SLMs share a grid (same shape, pitch, and wavelength),
@@ -610,41 +938,15 @@ class FourierSLM(
             A :class:`~slmsuite.hardware.cameraslms.FourierSLM` object with simulated
             hardware.
         """
-        # Read in the file.
-        data = load_h5(file_path)
-
-        # Check to see if it has the information we need.
-        if "__meta__" not in data:
-            raise ValueError(f"Cannot interpret file {file_path} without field '__meta__'. ")
-        for field in ("cam", "slm"):
-            if field not in data["__meta__"]:
-                raise ValueError(
-                    f"Cannot interpret file {file_path} without metadata field '{field}'. "
-                )
+        (data, cam, slm) = cls._load_hardware(file_path, gpu)
         cam_data = data["__meta__"]["cam"]
         slm_data = data["__meta__"]["slm"]
+        if cam.plane != "farfield":
+            raise ValueError(
+                f"File {file_path} was saved with a camera which images the SLM; "
+                "load it with NearfieldSLM.load()."
+            )
 
-        # Create the SLM and Camera objects. Every calibration is wavelength specific,
-        # so the wavelengths matter as much as the shapes.
-        slm = SimulatedSLM(
-            resolution=np.flip(slm_data["shape"]),
-            pitch_um=slm_data["pitch_um"],
-            bitdepth=slm_data["bitdepth"],
-            wav_um=slm_data["wav_um"],
-            wav_design_um=slm_data["wav_design_um"],
-            source=slm_data.get("source", None),
-            name=slm_data["name"],
-            gpu=gpu,
-        )
-        cam = SimulatedCamera(
-            slm=slm,
-            resolution=np.flip(cam_data["shape"]),
-            bitdepth=cam_data["bitdepth"],
-            pitch_um=cam_data["pitch_um"],
-            averaging=cam_data.get("averaging", None),
-            hdr=cam_data.get("hdr", None),
-            name=cam_data["name"],
-        )
         calibrations = data["__meta__"].get("calibrations", {})
 
         # A calibration file carries its payload at the top level rather than under
@@ -776,225 +1078,6 @@ class FourierSLM(
 
         self.logger.info("Fourier calibration (final)...")
         self.fourier_calibrate()
-
-    ### Calibration Helpers ###
-
-    def name_calibration(self, calibration_type):
-        """
-        Creates ``"{self.name}-{calibration_type}-calibration"``.
-
-        Parameters
-        ----------
-        calibration_type : str
-            The type of calibration to save. See :attr:`calibrations` for supported
-            options.
-
-        Returns
-        -------
-        name : str
-            The generated name.
-        """
-        return f"{self.name}-{calibration_type}-calibration"
-
-    def write_calibration(self, calibration_type, path, name):
-        """Backwards-compatibility alias for :meth:`save_calibration()`."""
-        warnings.warn(
-            "The backwards-compatible alias FourierSLM.write_calibration will be deprecated "
-            "in favor of FourierSLM.save_calibration in a future release."
-        )
-        self.save_calibration(calibration_type, path, name)
-
-    # Raw image stacks dominate the file size and only serve reprocessing in-session.
-    _CALIBRATION_UNSAVED = ("efficiency_raw", "background_raw")
-
-    def save_calibration(self, calibration_type, path=".", name=None):
-        """
-        Saves the calibration to a file like ``"path/name_id.h5"``.
-        Raw image stacks are omitted; the processed results are saved.
-
-        Parameters
-        ----------
-        calibration_type : str
-            The type of calibration to save. See :attr:`calibrations` for supported
-            options. Works for any key of :attr:`calibrations`.
-        path : str
-            Path to directory to save in. Default is current directory.
-        name : str OR None
-            Name of the save file. If ``None``, will use :meth:`name_calibration`.
-
-        Returns
-        -------
-        str
-            The file path that the calibration was saved to.
-        """
-        if calibration_type not in self.calibrations:
-            raise ValueError(
-                f"Could not find calibration '{calibration_type}' in calibrations. Options:\n"
-                + str(list(self.calibrations.keys()))
-            )
-
-        if name is None:
-            name = self.name_calibration(calibration_type)
-        file_path = generate_path(path, name, extension="h5")
-        save_h5(
-            file_path,
-            {
-                key: value
-                for (key, value) in self.calibrations[calibration_type].items()
-                if key not in self._CALIBRATION_UNSAVED
-            },
-        )
-
-        self.logger.info("Saved '%s' calibration to '%s'.", calibration_type, file_path)
-
-        return file_path
-
-    def read_calibration(self, calibration_type, file_path=None):
-        """Backwards-compatibility alias for :meth:`load_calibration()`."""
-        warnings.warn(
-            "The backwards-compatible alias FourierSLM.read_calibration will be deprecated "
-            "in favor of FourierSLM.load_calibration in a future release."
-        )
-        self.load_calibration(calibration_type, file_path)
-
-    def load_calibration(self, calibration_type, file_path=None):
-        """
-        Loads the calibration from a file.
-
-        Parameters
-        ----------
-        calibration_type : str
-            The type of calibration to load. See :attr:`calibrations` for supported
-            options.
-        file_path : str OR None
-            Full path to the calibration file. If ``None``, will
-            search the current directory for a file with a name like
-            the one returned by :meth:`name_calibration`.
-
-        Returns
-        -------
-        str
-            The file path that the calibration was loaded from.
-
-        Raises
-        ------
-        FileNotFoundError
-            If a file is not found.
-        """
-        if file_path is None:
-            path = os.path.abspath(".")
-
-            if len(calibration_type) > 4 and calibration_type[-3:] == ".h5":
-                file_path = calibration_type
-                split = file_path.split("-")
-                if len(split) > 3 and "calibration_" in split[-1]:
-                    calibration_type = split[-2]
-                else:
-                    raise ValueError(f"Could not parse calibration type from '{file_path}'.")
-            else:
-                name = self.name_calibration(calibration_type)
-                file_path = latest_path(path, name, extension="h5")
-
-            if file_path is None:
-                raise FileNotFoundError(
-                    f"Unable to find a calibration file like\n{os.path.join(path, name)}"
-                )
-
-        self.calibrations[calibration_type] = cal = load_h5(file_path)
-        self.logger.info("Loaded '%s' calibration from '%s'.", calibration_type, file_path)
-        cal_ver = cal.get("__version__", "an unknown version")
-
-        if cal_ver != __version__:
-            self.logger.warning(
-                "You are using slmsuite %s, but the calibration in '%s' was created in %s.",
-                __version__,
-                file_path,
-                cal_ver,
-            )
-
-        # Every calibration is wavelength specific, so flag a retuned source.
-        cal_wav_um = cal.get("__meta__", {}).get("slm", {}).get("wav_um", None)
-        if cal_wav_um is not None and not np.isclose(cal_wav_um, self.slm.wav_um):
-            self.logger.warning(
-                "The '%s' calibration was taken at %s um, but this SLM is set to %s um.",
-                calibration_type,
-                cal_wav_um,
-                self.slm.wav_um,
-            )
-
-        # Restore the measured phase response, as the SLM applies it on every write.
-        if calibration_type == "pixel":
-            self._pixel_calibration_apply_gamma()
-
-        return file_path
-
-    def _get_calibration_metadata(self):
-        return self.pickle(attributes=False, metadata=True)  # Pickle without heavy data.
-
-    def _get_calibration_frame(self, key):
-        """
-        The camera frame --- ``(woi, shape)`` --- that calibration ``key`` was taken in,
-        or ``None`` if the calibration does not record it.
-
-        ``woi`` fixes the window's offset on the sensor and ``shape`` the delivered image
-        size, so together they detect any change of WOI, binning, or orientation.
-        """
-        try:
-            cam = self.calibrations[key]["__meta__"]["cam"]
-            return (
-                tuple(int(v) for v in np.ravel(cam["woi"])),
-                tuple(int(v) for v in np.ravel(cam["shape"])),
-            )
-        except (KeyError, TypeError, ValueError):
-            return None
-
-    def _check_calibration_frame(self, key, raise_error=False):
-        """
-        Checks that the camera still delivers images in the frame that calibration
-        ``key`` was taken in.
-
-        Unlike the Fourier calibration --- which is stored against the raw sensor and so
-        survives a :meth:`~slmsuite.hardware.cameras.camera.Camera.set_woi()` --- several
-        calibrations hold camera-image quantities (positions in ``"ij"``, or whole
-        frames). Those silently mean something else once the window, binning, or
-        orientation changes.
-
-        Parameters
-        ----------
-        key : str
-            Key into :attr:`calibrations`.
-        raise_error : bool
-            Whether a mismatch raises :exc:`RuntimeError` instead of warning. Use for
-            calibrations holding whole frames, where the shapes must agree.
-
-        Returns
-        -------
-        bool
-            Whether the frame still matches (also ``True`` when unknown).
-        """
-        recorded = self._get_calibration_frame(key)
-        if recorded is None:
-            return True
-
-        current = (
-            tuple(int(v) for v in self.cam.woi),
-            tuple(int(v) for v in self.cam.shape),
-        )
-        if recorded == current:
-            return True
-
-        message = (
-            f"The '{key}' calibration was taken with the camera window {recorded[0]} delivering shape "
-            f"{recorded[1]}, but the camera now uses window {current[0]} delivering shape {current[1]}. This calibration "
-            "is stated in camera image coordinates and does not follow the window; "
-            "restore the window or re-run the calibration."
-        )
-
-        if raise_error:
-            raise RuntimeError(message)
-
-        self.logger.warning(message)
-        return False
 
 
 FourierSLM.fourier_calibration_build.__doc__ = SimulatedCamera.build_affine.__doc__

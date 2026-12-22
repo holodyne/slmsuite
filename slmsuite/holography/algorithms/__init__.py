@@ -47,6 +47,7 @@ try:
 except ImportError:  # Losses need torch.
     pass
 from slmsuite.holography.algorithms._multiplane import MultiplaneHologram as _MultiplaneHologram
+from slmsuite.holography.algorithms._nearfield import NearfieldHologram as _NearfieldHologram
 from slmsuite.holography.algorithms._spots import (
     CompressedSpotHologram as _CompressedSpotHologram,
 )
@@ -76,9 +77,14 @@ class MultiplaneHologram(_MultiplaneHologram):
     pass
 
 
+class NearfieldHologram(_NearfieldHologram):
+    pass
+
+
 # Hack to get the class and attribute docs to work.
 Hologram.__doc__ = _Hologram.__doc__
 FeedbackHologram.__doc__ = _FeedbackHologram.__doc__
 SpotHologram.__doc__ = _SpotHologram.__doc__
 CompressedSpotHologram.__doc__ = _CompressedSpotHologram.__doc__
 MultiplaneHologram.__doc__ = _MultiplaneHologram.__doc__
+NearfieldHologram.__doc__ = _NearfieldHologram.__doc__

@@ -29,10 +29,10 @@ from conftest import (
 from scipy import ndimage
 
 from slmsuite.hardware.cameras.simulated import SimulatedCamera
-from slmsuite.hardware.cameraslms import FourierSLM, _wavefront_superpixel
-from slmsuite.hardware.slms.simulated import SimulatedSLM
+from slmsuite.hardware.cameraslms import FourierSLM, NearfieldSLM, _wavefront_superpixel
+from slmsuite.hardware.slms.simulated import SimulatedDMD, SimulatedSLM
 from slmsuite.holography import analysis, toolbox
-from slmsuite.holography.algorithms import SpotHologram
+from slmsuite.holography.algorithms import NearfieldHologram, SpotHologram
 from slmsuite.holography.toolbox import convert_vector
 from slmsuite.holography.toolbox.phase import blaze, zernike_sum
 from slmsuite.misc.xp import as_numpy
@@ -2148,3 +2148,193 @@ def test_simulated_speckle_confined_to_farfield(simulated_system_factory, name):
     img = fs.cam.get_image().astype(float)
 
     assert img[mask].mean() > 100 * img[outside].mean(), "Speckle escaped the farfield."
+
+
+class TestFourierSLMAmplitude:
+    """Fourier calibration of an SLM whose levels differ in amplitude, such as a DMD."""
+
+    def _system(self):
+        incidence = -np.sin(np.radians(34.07)) * np.ones(2) / np.sqrt(2)
+        dmd = SimulatedDMD(
+            "dlp6500",
+            (1024, 768),
+            wav_um=0.515,
+            pixel={"fill": 1, "reflectance": 1, "incidence": incidence, "order": (4, 4)},
+        )
+        cam = SimulatedCamera(dmd, (1440, 1080), pitch_um=3.45, bitdepth=12)
+        cam.set_affine(f_eff=60e3, units="um")
+        return FourierSLM(cam, dmd)
+
+    def test_fourier_calibrate(self, temp_dir, subtests):
+        fs = self._system()
+        (M, b) = (np.array(fs.cam.M), np.array(fs.cam.b).ravel())
+
+        arrays = (
+            {"array_shape": [8, 6], "array_pitch": [30, 40]},
+            {"array_shape": [8, 6], "array_pitch": [30, 40], "array_center": (200, 0)},
+            {"array_shape": 5},
+        )
+        for array in arrays:
+            fs.fourier_calibrate(**{"array_pitch": 30, **array}, autoexpose=True)
+            fit = fs.fourier_affine
+
+            with subtests.test(f"{array}: the affine is the camera's, or its twin"):
+                error = min(np.abs(sign * fit.M - M).max() for sign in (1, -1))
+                assert error < 0.01 * np.abs(M).max()
+
+            with subtests.test(f"{array}: the undiffracted order is placed"):
+                np.testing.assert_allclose(fit.b.ravel(), b, atol=0.5)
+
+        mask = np.zeros(fs.slm.shape, dtype=fs.slm.dtype)
+        mask[:, :512] = 1
+
+        with subtests.test("a clone keeps the amplitudes of the levels"):
+            clone = fs.simulate()
+            assert tuple(clone.slm.gamma_amplitude) == (0, 1)
+            np.testing.assert_allclose(
+                clone.slm.get_efficiency(mask), fs.slm.get_efficiency(mask), rtol=1e-5
+            )
+            assert clone.slm.get_efficiency(mask)[0] == pytest.approx(0.25, rel=1e-2)
+
+        with subtests.test("a saved system loads with the amplitudes of the levels"):
+            loaded = FourierSLM.load(fs.save(temp_dir, "dmd"))
+            np.testing.assert_allclose(loaded.slm.gamma_amplitude, (0, 1))
+            np.testing.assert_allclose(
+                loaded.slm.get_efficiency(mask), fs.slm.get_efficiency(mask), rtol=1e-5
+            )
+
+        with subtests.test("a spot asked for at a camera pixel lands on it"):
+            target = np.array([[900.0, 300.0], [420.0, 760.0]])
+            hologram = SpotHologram((1024, 1024), target, basis="ij", cameraslm=fs)
+            hologram.optimize("WGS-Kim", maxiter=10, verbose=False)
+            fs.slm.set_phase(hologram.get_phase(), settle=True)
+            image = fs.cam.get_image().astype(float)
+            for i, j in target.T.astype(int):
+                window = image[j - 15 : j + 16, i - 15 : i + 16]
+                peak = np.unravel_index(np.argmax(window), window.shape)
+                assert np.max(np.abs(np.array(peak) - 15)) <= 1
+
+
+class TestNearfieldSLM:
+    """A camera which images the SLM: calibration, conversions and image shaping."""
+
+    M = np.array([[0.5, 0.03], [-0.03, 0.5]])
+    B = np.array([40.0, 30.0])
+
+    def _phase(self):
+        """A phase SLM under a Gaussian beam, imaged at half scale through a pupil."""
+        slm = SimulatedSLM((512, 384), pitch_um=8, wav_um=0.5)
+        (y, x) = np.indices(slm.shape)
+        beam = np.exp(-((x - 240) ** 2 + (y - 200) ** 2) / (2 * 220.0**2))
+        slm.source["amplitude_sim"] = slm.xp.asarray(beam, dtype=np.float32)
+        cam = SimulatedCamera(
+            slm, (340, 260), M=self.M, b=self.B, plane="nearfield", pupil=0.1 / slm.pitch[0]
+        )
+        ns = NearfieldSLM(cam, slm)
+        ns.slm.set_amplitude(np.ones(slm.shape))
+        cam.autoexpose(set_fraction=0.8, verbose=False)
+        return ns
+
+    def test_nearfield_calibrate(self, temp_dir, subtests):
+        ns = self._phase()
+        ns.nearfield_calibrate()
+        corners = np.array([[0, 511, 0, 511], [0, 0, 383, 383]], dtype=float)
+
+        with subtests.test("the fit places every corner of the SLM within a camera pixel"):
+            truth = self.M @ corners + self.B[:, None]
+            assert np.max(np.abs(ns.xyslm_to_ijcam(corners) - truth)) < 1
+
+        with subtests.test("the conversions invert each other"):
+            np.testing.assert_allclose(
+                ns.ijcam_to_xyslm(ns.xyslm_to_ijcam(corners)), corners, atol=1e-9
+            )
+
+        with subtests.test("an analytic calibration is returned as given"):
+            ns.nearfield_calibrate_analytic(self.M, self.B)
+            np.testing.assert_allclose(ns.nearfield_affine.M, self.M)
+            np.testing.assert_allclose(ns.nearfield_affine.b.ravel(), self.B)
+
+        with subtests.test("the system saves and loads with its camera and calibration"):
+            path = ns.save(temp_dir, "nearfield")
+            loaded = NearfieldSLM.load(path)
+            assert loaded.cam.plane == "nearfield" and loaded.cam.pupil == ns.cam.pupil
+            np.testing.assert_allclose(loaded.xyslm_to_ijcam(corners), ns.xyslm_to_ijcam(corners))
+            np.testing.assert_allclose(loaded.cam.M, self.M)
+            with pytest.raises(ValueError, match="images the SLM"):
+                FourierSLM.load(path)
+
+        with subtests.test("without a calibration the conversions raise"):
+            with pytest.raises(RuntimeError, match="Nearfield calibration"):
+                self._phase().xyslm_to_ijcam(corners)
+
+        with subtests.test("a grid on one line raises"):
+            with pytest.raises(ValueError, match="two blocks"):
+                ns.nearfield_calibrate(array_shape=(3, 1))
+
+        with subtests.test("a block which the camera does not see raises"):
+            dark = self._phase()
+            dark.cam.set_exposure(1e-9)
+            with pytest.raises(RuntimeError, match="not visible"):
+                dark.nearfield_calibrate()
+
+    def test_set_amplitude(self, subtests):
+        ns = self._phase()
+
+        with subtests.test("a one-bit phase SLM is not dithered"):
+            binary = SimulatedSLM((64, 48), bitdepth=1)
+            binary.set_amplitude(np.full(binary.shape, 0.5))
+            assert len(np.unique(as_numpy(binary.display))) == 1
+
+        with subtests.test("a hologram is displayed through its amplitude"):
+            ns.nearfield_calibrate_analytic(self.M, self.B)
+            hologram = NearfieldHologram(np.ones((260, 340)), ns)
+            hologram.amplitude = np.full(ns.slm.shape, 0.5)
+            ns.slm.set_amplitude(hologram)
+            by_hologram = as_numpy(ns.slm.display).copy()
+            ns.slm.set_amplitude(np.full(ns.slm.shape, 0.5))
+            np.testing.assert_array_equal(as_numpy(ns.slm.display), by_hologram)
+
+        ns.slm.source["amplitude_sim"] = ns.slm.xp.ones(ns.slm.shape, dtype=np.float32)
+        center = (slice(100, 160), slice(140, 200))
+
+        ns.slm.set_amplitude(np.ones(ns.slm.shape))
+        whole = ns.cam.render()[center].mean()
+
+        for amplitude in (0, 0.5, 0.8):
+            with subtests.test(f"a phase SLM images amplitude {amplitude} as its square"):
+                ns.slm.set_amplitude(np.full(ns.slm.shape, amplitude))
+                ratio = ns.cam.render()[center].mean() / whole
+                assert ratio == pytest.approx(amplitude**2, abs=0.01)
+
+    def test_nearfield_calibrate_dmd(self, subtests):
+        """A DMD dithers its amplitude; calibration and shaping run as on a phase SLM."""
+        incidence = -np.sin(np.radians(34.07)) * np.ones(2) / np.sqrt(2)
+        dmd = SimulatedDMD(
+            "dlp6500",
+            wav_um=0.515,
+            pixel={"fill": 1, "reflectance": 1, "incidence": incidence, "order": (4, 4)},
+        )
+        (y, x) = np.indices(dmd.shape)
+        beam = np.exp(-((x - 900) ** 2 + (y - 560) ** 2) / (2 * 700.0**2))
+        dmd.source["amplitude_sim"] = dmd.xp.asarray(beam, dtype=np.float32)
+        (M, b) = (0.25 * np.eye(2), np.array([20.0, 15.0]))
+        cam = SimulatedCamera(
+            dmd, (520, 300), M=M, b=b, plane="nearfield", pupil=0.06 / dmd.pitch[0]
+        )
+        ns = NearfieldSLM(cam, dmd)
+        ns.slm.set_amplitude(np.ones(dmd.shape))
+        cam.autoexpose(set_fraction=0.8, verbose=False)
+
+        with subtests.test("calibration"):
+            ns.nearfield_calibrate()
+            corners = np.array([[0, 1919, 0, 1919], [0, 0, 1079, 1079]], dtype=float)
+            truth = M @ corners + b[:, None]
+            assert np.max(np.abs(ns.xyslm_to_ijcam(corners) - truth)) < 1
+
+        with subtests.test("shaping"):
+            target = np.zeros((300, 520))
+            target[100:200, 180:340] = 1
+            NearfieldHologram(target, ns).optimize(maxiter=6, verbose=False)
+            image = ns.cam.get_image().astype(float)[106:194, 186:334]
+            assert np.std(image) / np.mean(image) < 0.03
+            assert set(np.unique(as_numpy(dmd.display))) == {0, 1}

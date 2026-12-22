@@ -19,13 +19,16 @@ from conftest import (
 from scipy import ndimage
 
 import slmsuite._plotting
-from slmsuite.hardware.slms.simulated import SimulatedSLM
+from slmsuite.hardware.cameras.simulated import SimulatedCamera
+from slmsuite.hardware.cameraslms import NearfieldSLM
+from slmsuite.hardware.slms.simulated import SimulatedDMD, SimulatedSLM
 from slmsuite.holography import analysis, toolbox
 from slmsuite.holography.algorithms import (
     CompressedSpotHologram,
     FeedbackHologram,
     Hologram,
     MultiplaneHologram,
+    NearfieldHologram,
     SpotHologram,
     _spots,
 )
@@ -41,6 +44,7 @@ from slmsuite.holography.analysis import Affine
 from slmsuite.holography.analysis.files import load_h5
 from slmsuite.holography.toolbox import Pixel
 from slmsuite.holography.toolbox.phase import blaze
+from slmsuite.misc.xp import as_numpy
 
 try:
     import cupy as cp
@@ -2799,3 +2803,196 @@ class TestFeedbackHologram:
 
         with subtests.test("the measured uniformity improves"):
             assert uniformity[-1] > uniformity[0]
+
+
+class TestHologramAmplitude:
+    """Holograms for an SLM whose levels differ in amplitude model the field it realizes."""
+
+    def _dmd(self):
+        incidence = -np.sin(np.radians(34.07)) * np.ones(2) / np.sqrt(2)
+        pixel = {"fill": 1, "reflectance": 1, "incidence": incidence, "order": (4, 4)}
+        return SimulatedDMD("dlp6500", (512, 384), wav_um=0.515, pixel=pixel)
+
+    def _spots(self, dmd):
+        (h, w) = dmd.shape
+        grid = np.array(np.meshgrid(np.arange(4), np.arange(4))).reshape(2, -1)
+        return grid * 16 + [[w // 2 + 60], [h // 2 - 70]]
+
+    def _delivered(self, dmd, hologram, spots):
+        kxy = toolbox.convert_vector(spots, ("knm", dmd.shape), "kxy", hardware=dmd)
+        dmd.set_phase(hologram, phase_correct=False)
+        return dmd.get_efficiency(kxy=kxy)
+
+    def test_realized_field(self, subtests):
+        dmd = self._dmd()
+        spots = self._spots(dmd)
+
+        hologram = SpotHologram(dmd.shape, spots, basis="knm", slm_shape=dmd)
+        hologram.optimize("WGS-Kim", maxiter=30, verbose=False, stat_groups=["computational_spot"])
+        delivered = self._delivered(dmd, hologram, spots)
+
+        with subtests.test("the predicted efficiency is what the SLM delivers"):
+            predicted = hologram.stats["stats"]["computational_spot"]["efficiency"][-1]
+            assert predicted == pytest.approx(delivered.sum(), rel=0.02)
+            assert delivered.sum() < 1 / np.pi**2
+
+        with subtests.test("the spots are leveled through the binarization"):
+            ideal = SpotHologram(dmd.shape, spots, basis="knm", slm_shape=dmd)
+            ideal._realized_field = None
+            ideal.optimize("WGS-Kim", maxiter=30, verbose=False)
+            unaware = self._delivered(dmd, ideal, spots)
+            assert np.std(delivered) / np.mean(delivered) < 0.05
+            assert np.std(delivered) < 0.8 * np.std(unaware)
+
+        with subtests.test("an image target reports the incident fraction"):
+            target = np.zeros(dmd.shape)
+            target[110:130, 330:400] = 1
+            image = Hologram(target, slm_shape=dmd)
+            image.optimize("WGS-Leonardo", maxiter=10, verbose=False, stat_groups=["computational"])
+            assert image.stats["stats"]["computational"]["efficiency"][-1] < 1 / np.pi**2
+
+        with subtests.test("a gradient method raises"):
+            with pytest.raises(NotImplementedError, match="levels"):
+                SpotHologram(dmd.shape, spots, basis="knm", slm_shape=dmd).optimize(
+                    "CG", maxiter=1, verbose=False
+                )
+
+        with subtests.test("a phase SLM is modeled as it was"):
+            slm = SimulatedSLM((64, 48))
+            assert Hologram(np.ones((48, 64)), slm_shape=slm)._realized_field is None
+
+
+class TestNearfieldHologram:
+    """Camera feedback on the amplitude of an imaged SLM, through the optimize contract."""
+
+    M = np.array([[0.5, 0.03], [-0.03, 0.5]])
+    B = np.array([40.0, 30.0])
+    INSIDE = (slice(96, 164), slice(126, 214))
+
+    def _system(self):
+        """A phase SLM under a Gaussian beam, imaged at half scale through a pupil."""
+        slm = SimulatedSLM((512, 384), pitch_um=8, wav_um=0.5)
+        (y, x) = np.indices(slm.shape)
+        beam = np.exp(-((x - 240) ** 2 + (y - 200) ** 2) / (2 * 220.0**2))
+        slm.source["amplitude_sim"] = slm.xp.asarray(beam, dtype=np.float32)
+        cam = SimulatedCamera(
+            slm, (340, 260), M=self.M, b=self.B, plane="nearfield", pupil=0.1 / slm.pitch[0]
+        )
+        ns = NearfieldSLM(cam, slm)
+        ns.nearfield_calibrate_analytic(self.M, self.B)
+        ns.slm.set_amplitude(np.ones(slm.shape))
+        cam.autoexpose(set_fraction=0.8, verbose=False)
+        return ns
+
+    def _target(self):
+        target = np.zeros((260, 340))
+        target[90:170, 120:220] = 1
+        return target
+
+    def _spread(self, ns):
+        image = ns.cam.get_image().astype(float)[self.INSIDE]
+        return np.std(image) / np.mean(image)
+
+    def test_init(self, subtests):
+        ns = self._system()
+
+        with subtests.test("the target is resampled onto the SLM and normalized"):
+            hologram = NearfieldHologram(self._target(), ns)
+            assert hologram.target.shape == ns.slm.shape
+            assert np.sum(hologram.target**2) == pytest.approx(1, rel=1e-5)
+            assert hologram.target[200, 250] > 0 and hologram.target[20, 20] == 0
+            assert hologram.amplitude is None and hologram.iter == 0
+
+        with subtests.test("a target of another shape, a dark or a non-finite target raises"):
+            with pytest.raises(ValueError, match="shape"):
+                NearfieldHologram(np.ones((10, 10)), ns)
+            with pytest.raises(ValueError, match="dark"):
+                NearfieldHologram(np.zeros((260, 340)), ns)
+            with pytest.raises(ValueError, match="finite"):
+                NearfieldHologram(np.full((260, 340), np.nan), ns)
+
+        with subtests.test("before an optimization the amplitude is the whole SLM"):
+            hologram.measure()
+            assert np.all(hologram.get_amplitude() == 1) and hologram.img_ij.shape == (260, 340)
+
+    def test_optimize(self, subtests):
+        ns = self._system()
+        lit = self._spread(ns)
+        whole = ns.cam.get_image().astype(float)[self.INSIDE].min()
+        hologram = NearfieldHologram(self._target(), ns)
+        hologram.optimize("WGS-Leonardo", maxiter=6, verbose=False, stat_groups=["experimental_ij"])
+
+        with subtests.test("feedback flattens the image inside the target"):
+            assert lit > 0.05 and self._spread(ns) < 0.02
+
+        with subtests.test("the image is dark outside the target and bright inside"):
+            image = ns.cam.get_image().astype(float)
+            assert image[:60].mean() < 0.02 * image[self.INSIDE].mean()
+            assert image[self.INSIDE].mean() > 0.8 * whole
+
+        with subtests.test("the amplitude is on display, within [0, 1]"):
+            amplitude = hologram.get_amplitude()
+            assert amplitude.shape == ns.slm.shape and 0 <= amplitude.min() <= amplitude.max() <= 1
+            displayed = as_numpy(ns.slm.display).copy()
+            ns.slm.set_amplitude(hologram)
+            np.testing.assert_array_equal(as_numpy(ns.slm.display), displayed)
+
+        with subtests.test("iterations, flags and statistics are recorded"):
+            assert hologram.iter == 6 and hologram.flags["method"] == "WGS-Leonardo"
+            assert len(hologram.stats["stats"]["experimental_ij"]["efficiency"]) == 6
+            assert hologram.stats["method"] == ["WGS-Leonardo"] * 6
+
+        with subtests.test("a further call continues from the amplitude"):
+            before = hologram.get_amplitude().copy()
+            hologram.optimize("WGS-Leonardo", maxiter=1, verbose=False)
+            assert hologram.iter == 7
+            assert np.mean(np.abs(hologram.get_amplitude() - before)) < 0.01
+
+        with subtests.test("reset forgets the amplitude and the statistics"):
+            hologram.reset()
+            assert hologram.amplitude is None and hologram.iter == 0
+            assert hologram.stats["stats"] == {}
+
+    def test_optimize_arguments(self, subtests):
+        ns = self._system()
+        hologram = NearfieldHologram(self._target(), ns)
+
+        with subtests.test("an unweighted method raises"):
+            for method in ("GS", "CG"):
+                with pytest.raises(ValueError, match="weighted"):
+                    hologram.optimize(method)
+
+        with subtests.test("computational feedback and statistics raise"):
+            with pytest.raises(ValueError, match="not supported"):
+                hologram.optimize("WGS-Leonardo", feedback="computational")
+            with pytest.raises(ValueError, match="not supported"):
+                hologram.optimize("WGS-Leonardo", stat_groups=["computational"])
+            with pytest.raises(ValueError, match="not supported"):
+                hologram.optimize("WGS-Leonardo", raw_stats=True)
+
+        with subtests.test("a target reaching past the lit SLM does not dim the rest"):
+            wide = np.zeros((260, 340))
+            wide[90:170, 120:340] = 1
+            NearfieldHologram(wide, ns).optimize(maxiter=4, verbose=False)
+            image = ns.cam.get_image().astype(float)
+            assert image[self.INSIDE].mean() > 0.3 * image.max() > 0
+
+        with subtests.test("a target which the whole SLM cannot light raises"):
+            ns.cam.set_exposure(1e-9)
+            with pytest.raises(ValueError, match="dark"):
+                NearfieldHologram(self._target(), ns).optimize(maxiter=1, verbose=False)
+            ns.cam.autoexpose(set_fraction=0.8, verbose=False)
+
+        with subtests.test("a callback sees each measurement and can stop the loop"):
+            seen = []
+
+            def callback(h):
+                seen.append(h.img_ij is not None)
+                return len(seen) == 2
+
+            hologram.optimize("WGS-Leonardo", maxiter=5, verbose=False, callback=callback)
+            assert seen == [True, True] and hologram.iter == 1
+
+        with subtests.test("method flags are taken"):
+            hologram.optimize("WGS-Leonardo", maxiter=1, verbose=False, feedback_exponent=0.5)
+            assert hologram.flags["feedback_exponent"] == 0.5

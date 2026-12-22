@@ -43,6 +43,13 @@ class _FourierCalibration:
         - The ``"kxy"`` space can lead to non-integer ``array_pitch`` in
           ``"knm"``-space. This is not ideal (see Tip).
 
+        Important
+        ~~~~~~~~~
+        A binary amplitude hologram sends the array into two orders, images of each
+        other through the undiffracted order, which no image in the focal plane tells
+        apart. The calibration of an amplitude SLM is of one of the two: positions and
+        feedback are consistent with it, while the sign of depth is a convention.
+
         Tip
         ~~~
         For best results, ``array_pitch`` should be integer data. Otherwise non-uniform
@@ -58,7 +65,9 @@ class _FourierCalibration:
             Passed to :meth:`~slmsuite.holography.algorithms.SpotHologram.make_rectangular_array()`
             **in the** ``"knm"`` **basis.**  ``array_center`` is not passed directly, and is
             processed as being relative to the center of ``"knm"`` space, the position
-            of the 0th order. If ``None`` the array is centered.
+            of the 0th order. If ``None`` the array is centered, or, for an SLM with a
+            :attr:`~slmsuite.hardware.slms.slm.SLM.gamma_amplitude`, placed clear of
+            the undiffracted order.
         plot : int OR bool
             Whether to provide visual feedback, options are:
 
@@ -120,6 +129,24 @@ class _FourierCalibration:
         if np.any(np.array(array_pitch) <= 0):
             raise ValueError("array_pitch must be positive.")
 
+        # An amplitude SLM leaves a bright undiffracted order, and mirrors the array
+        # through it as a twin: keep the array clear of both.
+        twin = self.slm.gamma_amplitude is not None
+        if twin and array_center is None:
+            array_center = (np.array(array_shape) + 3) * np.array(array_pitch) / 2
+
+        def split_zeroth(image):
+            """The centroid of the brightest pixels of ``image``, and ``image`` less them."""
+            (rows, columns) = np.nonzero(image == image.max())
+            (row, column, r) = (
+                int(rows.mean()),
+                int(columns.mean()),
+                max(2, min(image.shape) // 100),
+            )
+            image = np.array(image)
+            image[max(0, row - r) : row + r + 1, max(0, column - r) : column + r + 1] = 0
+            return (format_2vectors((columns.mean(), rows.mean())), image)
+
         # Make and project a GS hologram across a normal grid of kvecs
         try:
             hologram = self.fourier_grid_project(
@@ -151,7 +178,10 @@ class _FourierCalibration:
 
         # Optional step -- expose and focus the spots.
         if autoexpose or isinstance(autoexpose, dict):
-            self.cam.autoexpose(**(autoexpose if isinstance(autoexpose, dict) else {}))
+            autoexpose_kwargs = dict(autoexpose) if isinstance(autoexpose, dict) else {}
+            if twin:
+                autoexpose_kwargs.setdefault("metric", lambda image: split_zeroth(image)[1].max())
+            self.cam.autoexpose(**autoexpose_kwargs)
 
         if autofocus or isinstance(autofocus, dict):
             self.cam.autofocus(
@@ -163,6 +193,8 @@ class _FourierCalibration:
             )
 
         img = self.cam.get_image()
+        if twin:
+            zeroth = split_zeroth(img)[0]
 
         # Get orientation of projected array
         try:
@@ -188,6 +220,11 @@ class _FourierCalibration:
                 [M[1, 0] * scaling[0], M[1, 1] * scaling[1]],
             ]
         )
+
+        # The array and its twin fit equally well; the undiffracted order tells which
+        # of the two the fit centered on.
+        if twin and np.linalg.norm(b + M @ a - zeroth) < np.linalg.norm(b - M @ a - zeroth):
+            M = -M
 
         kxyslm_to_ijcam = Affine(M, b, a)
         # kxyslm -> ijcam -> ijraw

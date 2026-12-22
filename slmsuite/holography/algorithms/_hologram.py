@@ -109,7 +109,204 @@ if torch is not None:
             return -torch.sum(torch.square(torch.abs(input))) + 10 * torch.std(torch.abs(input))
 
 
-class Hologram(_HologramStats, _Loggable):
+class _HologramWeighting:
+    """
+    Hidden superclass with the flag parsing and the weight update rules which every
+    optimization of the weighted Gerchberg-Saxton family shares.
+    """
+
+    def _update_flags(self, method, feedback, stat_groups, **kwargs):
+        """
+        Helper function for :meth:`optimize()` to parse arguments.
+        """
+        # 0) Check and record method.
+        methods = list(ALGORITHM_DEFAULTS.keys())
+        if method not in methods:
+            raise ValueError(f"Unrecognized method '{method}'.\nValid methods include {methods}")
+        self.flags["method"] = method
+
+        # 1) Parse flags:
+        # 1.0) Only Kim latches fixed_phase, and only mid-run; a user flag is set below.
+        if "Kim" not in method:
+            self.flags["fixed_phase"] = False
+
+        # 1.1) Set defaults if not already set.
+        for flag, value in ALGORITHM_DEFAULTS[method].items():
+            if flag not in self.flags:
+                self.flags[flag] = copy.deepcopy(value)
+        if "fixed_phase" not in self.flags:
+            self.flags["fixed_phase"] = False
+
+        # 1.2) Parse kwargs as flags.
+        for flag in kwargs:
+            self.flags[flag] = kwargs[flag]
+
+        # 1.3) Add in non-defaulted flags, with error checks
+        if stat_groups is None:
+            stat_groups = []
+        for group in stat_groups:
+            if group not in STAT_GROUP_OPTIONS:
+                raise ValueError(
+                    f"Statistics group '{group}' not recognized.\n"
+                    f"Valid options: {STAT_GROUP_OPTIONS}"
+                )
+        self.flags["stat_groups"] = stat_groups
+
+        if feedback is not None:
+            if feedback not in FEEDBACK_OPTIONS:
+                raise ValueError(
+                    f"Feedback '{feedback}' not recognized as a feedback option.\nValid options: {FEEDBACK_OPTIONS}"
+                )
+            # FEEDBACK_OPTIONS is what exists; this is what this class can act on.
+            # Anything else would be accepted and then never weight anything.
+            if feedback not in self._feedback_supported:
+                raise ValueError(
+                    f"Feedback '{feedback}' is not supported by {type(self).__name__}.\n"
+                    f"Supported options: {list(self._feedback_supported)}"
+                )
+            self.flags["feedback"] = feedback
+
+        # 1.4) Log the method-specific flags.
+        self.logger.debug(
+            "Optimizing with '%s' using method-specific flags: %s",
+            method,
+            {
+                key: value
+                for (key, value) in self.flags.items()
+                if key in ALGORITHM_DEFAULTS[method]
+            },
+        )
+
+    def _update_weights_generic(self, weight_amp, feedback_amp, target_amp, xp=cp, nan_checks=True):
+        """
+        Helper function to process weight feedback according to the chosen weighting method.
+
+        Caution
+        ~~~~~~~
+        ``weight_amp`` **is** modified in-place.
+
+        Parameters
+        ----------
+        weight_amp : numpy.ndarray OR cupy.ndarray
+            Weights to update.
+        feedback_amp : numpy.ndarray OR cupy.ndarray
+            Measured or result amplitudes corresponding to ``weight_amp``.
+            Should be the same size as ``weight_amp``.
+        target_amp : numpy.ndarray OR cupy.ndarray OR None
+            Necessary in the case where ``target_amp`` is not uniform, such that the weighting can
+            properly be applied to bring the feedback closer to the target.
+        xp : module
+            This function is used by both :mod:`cupy` and :mod:`numpy`, so we have the option
+            for either. Defaults to :mod:`cupy`.
+        nan_checks : bool
+            Whether to enable checks to avoid division by zero or ``nan`` infiltration.
+
+        Returns
+        -------
+        numpy.ndarray OR cupy.ndarray
+            The updated ``weight_amp``.
+        """
+        method = self.flags["method"].lower()
+        if method[:4] != "wgs-":
+            raise ValueError("Weighting is only for WGS.")
+        method = method[4:]
+
+        feedback_corrected = xp.array(feedback_amp, copy=True, dtype=self.dtype)
+        feedback_corrected *= 1 / Hologram._norm(feedback_corrected, xp=xp)
+
+        if "wu" in method or "tanh" in method:  # Additive
+            target_amp = xp.array(target_amp, copy=True, dtype=self.dtype)
+            target_amp *= 1 / Hologram._norm(target_amp, xp=xp)
+            feedback_corrected *= -1
+            feedback_corrected += target_amp
+        else:  # Multiplicative
+            xp.divide(
+                feedback_corrected,
+                xp.array(target_amp, copy=(False if np.__version__[0] == "1" else None)),
+                out=feedback_corrected,
+            )
+
+            if nan_checks:
+                feedback_corrected[feedback_corrected == xp.inf] = 1
+                feedback_corrected[
+                    xp.array(target_amp, copy=(False if np.__version__[0] == "1" else None)) == 0
+                ] = 1
+
+                xp.nan_to_num(feedback_corrected, copy=False, nan=1)
+
+        # Fix feedback according to the desired method.
+        if "leonardo" in method or "kim" in method:
+            # 1/(x^p)
+            xp.power(feedback_corrected, -self.flags["feedback_exponent"], out=feedback_corrected)
+        elif "nogrette" in method.lower():
+            # 1/(1 - g(1 - x/<x>))
+            feedback_corrected *= -(1 / xp.nanmean(feedback_corrected))
+            feedback_corrected += 1
+            feedback_corrected *= -self.flags["feedback_factor"]
+            feedback_corrected += 1
+            xp.reciprocal(feedback_corrected, out=feedback_corrected)
+        elif "wu" in method:
+            feedback_corrected = xp.exp(self.flags["feedback_exponent"] * feedback_corrected)
+        elif "tanh" in method:
+            feedback_corrected = self.flags["feedback_factor"] * xp.tanh(
+                self.flags["feedback_exponent"] * feedback_corrected
+            )
+            feedback_corrected += 1
+        else:
+            raise ValueError(
+                f"Method '{self.flags['method']}' not recognized by Hologram.optimize()"
+            )
+
+        if nan_checks:
+            feedback_corrected[feedback_corrected == xp.inf] = 1
+
+        # Update the weights.
+        weight_amp *= feedback_corrected
+
+        if nan_checks:
+            xp.nan_to_num(weight_amp, copy=False, nan=0.0001)
+            # weight_amp[weight_amp == np.inf] = 1
+
+        # Normalize amp, as methods may have broken conservation.
+        weight_amp *= 1 / Hologram._norm(weight_amp, xp=xp)
+
+        return weight_amp
+
+    @staticmethod
+    def _norm(matrix, xp=cp):
+        r"""
+        Computes the root of the sum of squares of the given ``matrix``.
+
+        .. math:: \sqrt{\iint |\vec{E}|^2}.
+
+        Parameters
+        ----------
+        matrix : numpy.ndarray OR cupy.ndarray
+            Data, potentially complex.
+        xp : module
+            This function is used by :mod:`cupy`, :mod:`numpy`, and :mod:`torch`,
+            so we have the option for any of the three. Defaults to :mod:`cupy`.
+
+        Returns
+        -------
+        float
+            The result.
+        """
+        if torch is not None and torch.is_tensor(matrix):
+            xp = torch
+
+        if xp is torch:
+            is_complex = torch.is_complex(matrix)
+        else:
+            is_complex = xp.iscomplexobj(matrix)
+
+        if is_complex:
+            return xp.sqrt(xp.nansum(xp.square(xp.abs(matrix))))
+        else:
+            return xp.sqrt(xp.nansum(xp.square(matrix)))
+
+
+class Hologram(_HologramStats, _HologramWeighting, _Loggable):
     r"""
     Phase retrieval methods applied to holography (DFT-based).
     See :meth:`.optimize()` to learn about the methods implemented for hologram optimization.
@@ -308,6 +505,9 @@ class Hologram(_HologramStats, _Loggable):
 
     # Feedback sources this class can actually weight against.
     _feedback_supported = ("computational",)
+
+    # Maps a phase onto the field its SLM realizes for it; None for an ideal phase SLM.
+    _realized_field = None
 
     def __init__(
         self,
@@ -1216,7 +1416,19 @@ class Hologram(_HologramStats, _Loggable):
         (i0, i1, i2, i3) = self._unpad_slice
         self.nearfield.fill(0)
 
-        if phase_torch is None:
+        if self._realized_field is not None:
+            # The field which the SLM realizes for the phase, quantization included.
+            if phase_torch is not None:
+                raise NotImplementedError(
+                    "Gradient methods cannot optimize through the levels of this SLM."
+                )
+            field = cp.asarray(self._realized_field(self.phase), dtype=self.dtype_complex)
+            if self.propagation_kernel is not None:
+                field *= cp.exp(1j * self.propagation_kernel)
+            self.nearfield[i0:i1, i2:i3] = self.amp * field
+
+            return self.nearfield
+        elif phase_torch is None:
             if self.propagation_kernel is None:
                 self.nearfield[i0:i1, i2:i3] = self.amp * cp.exp(1j * self.phase)
             else:
@@ -1636,68 +1848,6 @@ class Hologram(_HologramStats, _Loggable):
         else:
             raise ValueError(f"Unsupported optimization method '{method}'")
 
-    def _update_flags(self, method, feedback, stat_groups, **kwargs):
-        """
-        Helper function for :meth:`optimize()` to parse arguments.
-        """
-        # 0) Check and record method.
-        methods = list(ALGORITHM_DEFAULTS.keys())
-        if method not in methods:
-            raise ValueError(f"Unrecognized method '{method}'.\nValid methods include {methods}")
-        self.flags["method"] = method
-
-        # 1) Parse flags:
-        # 1.0) Only Kim latches fixed_phase, and only mid-run; a user flag is set below.
-        if "Kim" not in method:
-            self.flags["fixed_phase"] = False
-
-        # 1.1) Set defaults if not already set.
-        for flag, value in ALGORITHM_DEFAULTS[method].items():
-            if flag not in self.flags:
-                self.flags[flag] = copy.deepcopy(value)
-        if "fixed_phase" not in self.flags:
-            self.flags["fixed_phase"] = False
-
-        # 1.2) Parse kwargs as flags.
-        for flag in kwargs:
-            self.flags[flag] = kwargs[flag]
-
-        # 1.3) Add in non-defaulted flags, with error checks
-        if stat_groups is None:
-            stat_groups = []
-        for group in stat_groups:
-            if group not in STAT_GROUP_OPTIONS:
-                raise ValueError(
-                    f"Statistics group '{group}' not recognized.\n"
-                    f"Valid options: {STAT_GROUP_OPTIONS}"
-                )
-        self.flags["stat_groups"] = stat_groups
-
-        if feedback is not None:
-            if feedback not in FEEDBACK_OPTIONS:
-                raise ValueError(
-                    f"Feedback '{feedback}' not recognized as a feedback option.\nValid options: {FEEDBACK_OPTIONS}"
-                )
-            # FEEDBACK_OPTIONS is what exists; this is what this class can act on.
-            # Anything else would be accepted and then never weight anything.
-            if feedback not in self._feedback_supported:
-                raise ValueError(
-                    f"Feedback '{feedback}' is not supported by {type(self).__name__}.\n"
-                    f"Supported options: {list(self._feedback_supported)}"
-                )
-            self.flags["feedback"] = feedback
-
-        # 1.4) Log the method-specific flags.
-        self.logger.debug(
-            "Optimizing with '%s' using method-specific flags: %s",
-            method,
-            {
-                key: value
-                for (key, value) in self.flags.items()
-                if key in ALGORITHM_DEFAULTS[method]
-            },
-        )
-
     # GS- or WGS-type optimization.
     def optimize_gs(self, iterations, callback):
         r"""
@@ -2090,101 +2240,6 @@ class Hologram(_HologramStats, _Loggable):
                 return torch.as_tensor(array, device="cuda")
 
     # Weighting functions.
-    def _update_weights_generic(self, weight_amp, feedback_amp, target_amp, xp=cp, nan_checks=True):
-        """
-        Helper function to process weight feedback according to the chosen weighting method.
-
-        Caution
-        ~~~~~~~
-        ``weight_amp`` **is** modified in-place.
-
-        Parameters
-        ----------
-        weight_amp : numpy.ndarray OR cupy.ndarray
-            Weights to update.
-        feedback_amp : numpy.ndarray OR cupy.ndarray
-            Measured or result amplitudes corresponding to ``weight_amp``.
-            Should be the same size as ``weight_amp``.
-        target_amp : numpy.ndarray OR cupy.ndarray OR None
-            Necessary in the case where ``target_amp`` is not uniform, such that the weighting can
-            properly be applied to bring the feedback closer to the target.
-        xp : module
-            This function is used by both :mod:`cupy` and :mod:`numpy`, so we have the option
-            for either. Defaults to :mod:`cupy`.
-        nan_checks : bool
-            Whether to enable checks to avoid division by zero or ``nan`` infiltration.
-
-        Returns
-        -------
-        numpy.ndarray OR cupy.ndarray
-            The updated ``weight_amp``.
-        """
-        method = self.flags["method"].lower()
-        if method[:4] != "wgs-":
-            raise ValueError("Weighting is only for WGS.")
-        method = method[4:]
-
-        feedback_corrected = xp.array(feedback_amp, copy=True, dtype=self.dtype)
-        feedback_corrected *= 1 / Hologram._norm(feedback_corrected, xp=xp)
-
-        if "wu" in method or "tanh" in method:  # Additive
-            target_amp = xp.array(target_amp, copy=True, dtype=self.dtype)
-            target_amp *= 1 / Hologram._norm(target_amp, xp=xp)
-            feedback_corrected *= -1
-            feedback_corrected += target_amp
-        else:  # Multiplicative
-            xp.divide(
-                feedback_corrected,
-                xp.array(target_amp, copy=(False if np.__version__[0] == "1" else None)),
-                out=feedback_corrected,
-            )
-
-            if nan_checks:
-                feedback_corrected[feedback_corrected == xp.inf] = 1
-                feedback_corrected[
-                    xp.array(target_amp, copy=(False if np.__version__[0] == "1" else None)) == 0
-                ] = 1
-
-                xp.nan_to_num(feedback_corrected, copy=False, nan=1)
-
-        # Fix feedback according to the desired method.
-        if "leonardo" in method or "kim" in method:
-            # 1/(x^p)
-            xp.power(feedback_corrected, -self.flags["feedback_exponent"], out=feedback_corrected)
-        elif "nogrette" in method.lower():
-            # 1/(1 - g(1 - x/<x>))
-            feedback_corrected *= -(1 / xp.nanmean(feedback_corrected))
-            feedback_corrected += 1
-            feedback_corrected *= -self.flags["feedback_factor"]
-            feedback_corrected += 1
-            xp.reciprocal(feedback_corrected, out=feedback_corrected)
-        elif "wu" in method:
-            feedback_corrected = xp.exp(self.flags["feedback_exponent"] * feedback_corrected)
-        elif "tanh" in method:
-            feedback_corrected = self.flags["feedback_factor"] * xp.tanh(
-                self.flags["feedback_exponent"] * feedback_corrected
-            )
-            feedback_corrected += 1
-        else:
-            raise ValueError(
-                f"Method '{self.flags['method']}' not recognized by Hologram.optimize()"
-            )
-
-        if nan_checks:
-            feedback_corrected[feedback_corrected == xp.inf] = 1
-
-        # Update the weights.
-        weight_amp *= feedback_corrected
-
-        if nan_checks:
-            xp.nan_to_num(weight_amp, copy=False, nan=0.0001)
-            # weight_amp[weight_amp == np.inf] = 1
-
-        # Normalize amp, as methods may have broken conservation.
-        weight_amp *= 1 / Hologram._norm(weight_amp, xp=xp)
-
-        return weight_amp
-
     def _update_weights(self):
         """
         Change :attr:`weights` to optimize towards the :attr:`target` using feedback from
@@ -2198,13 +2253,22 @@ class Hologram(_HologramStats, _Loggable):
     def _set_pixel(self, slm):
         """
         Takes the :attr:`pixel` of ``slm`` (an SLM or CameraSLM; anything else has none),
-        along with the blaze of its wavefront correction.
+        along with the blaze of its wavefront correction, and the field which an SLM
+        with a :attr:`~slmsuite.hardware.slms.slm.SLM.gamma_amplitude` realizes.
         """
         slm = getattr(slm, "slm", slm)
         self.pixel = getattr(slm, "pixel", None)
         if self.pixel is not None:
             self._pixel_blaze = slm._get_source_blaze()
         self._pixel_slm = slm if hasattr(slm, "pixel") else None
+        if getattr(slm, "gamma_amplitude", None) is not None:
+
+            def realized_field(phase):
+                correction = slm._get_source_phase()
+                phase = as_backend(phase, slm.xp) + correction
+                return slm.get_realized_field(phase) * slm.xp.exp(-1j * correction)
+
+            self._realized_field = realized_field
 
     @property
     def pixel(self):
@@ -2238,6 +2302,15 @@ class Hologram(_HologramStats, _Loggable):
             self._pixel_amp = cp.abs(self.pixel.amplitude(kxy)).astype(self.dtype)
 
         return self._pixel_amp
+
+    def _get_incident_power(self):
+        """
+        The power which statistics take as the whole: that of the farfield, which an
+        SLM that realizes only part of its source falls short of.
+        """
+        if self._realized_field is None:
+            return cp.sum(cp.square(self.amp_ff))
+        return cp.sum(cp.square(self.amp))
 
     def _get_amp_ff_pixel(self):
         """
@@ -2318,36 +2391,3 @@ class Hologram(_HologramStats, _Loggable):
 
         with cp.cuda.Device(device):
             return mempool.get_limit()
-
-    @staticmethod
-    def _norm(matrix, xp=cp):
-        r"""
-        Computes the root of the sum of squares of the given ``matrix``.
-
-        .. math:: \sqrt{\iint |\vec{E}|^2}.
-
-        Parameters
-        ----------
-        matrix : numpy.ndarray OR cupy.ndarray
-            Data, potentially complex.
-        xp : module
-            This function is used by :mod:`cupy`, :mod:`numpy`, and :mod:`torch`,
-            so we have the option for any of the three. Defaults to :mod:`cupy`.
-
-        Returns
-        -------
-        float
-            The result.
-        """
-        if torch is not None and torch.is_tensor(matrix):
-            xp = torch
-
-        if xp is torch:
-            is_complex = torch.is_complex(matrix)
-        else:
-            is_complex = xp.iscomplexobj(matrix)
-
-        if is_complex:
-            return xp.sqrt(xp.nansum(xp.square(xp.abs(matrix))))
-        else:
-            return xp.sqrt(xp.nansum(xp.square(matrix)))

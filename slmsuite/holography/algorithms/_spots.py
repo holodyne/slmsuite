@@ -1737,13 +1737,12 @@ class SpotHologram(_AbstractSpotHologram):
                     amp_ff[self.spot_knm_rounded[1, :], self.spot_knm_rounded[0, :]],
                     self.spot_amp,
                     efficiency_compensation=False,
-                    total=cp.sum(cp.square(self.amp_ff)),
+                    total=self._get_incident_power(),
                     raw="raw_stats" in self.flags and self.flags["raw_stats"],
                 )
             else:
                 # Spot size is wider than a pixel: integrate a window around each spot
                 if cp != np:
-                    pwr_ff = cp.square(self.amp_ff)
                     pwr_feedback = analysis.take(
                         cp.square(amp_ff),
                         self.spot_knm_rounded,
@@ -1758,11 +1757,10 @@ class SpotHologram(_AbstractSpotHologram):
                         self.spot_amp,
                         xp=cp,
                         efficiency_compensation=False,
-                        total=cp.sum(pwr_ff),
+                        total=self._get_incident_power(),
                         raw="raw_stats" in self.flags and self.flags["raw_stats"],
                     )
                 else:
-                    pwr_ff = np.square(self.amp_ff)
                     pwr_feedback = analysis.take(
                         np.square(amp_ff),
                         self.spot_knm_rounded,
@@ -1776,7 +1774,7 @@ class SpotHologram(_AbstractSpotHologram):
                         self.spot_amp,
                         xp=np,
                         efficiency_compensation=False,
-                        total=np.sum(pwr_ff),
+                        total=float(self._get_incident_power()),
                         raw="raw_stats" in self.flags and self.flags["raw_stats"],
                     )
 

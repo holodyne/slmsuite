@@ -129,10 +129,10 @@ class _HologramStats:
                 efficiency_compensation=False,
                 raw="raw_stats" in self.flags and self.flags["raw_stats"],
             )
-            if self.pixel is not None:
-                # The overlap is of shapes; the pixel returns only part of the incident power.
+            if self.pixel is not None or self._realized_field is not None:
+                # The overlap is of shapes; the SLM returns only part of the incident power.
                 stats["computational"]["efficiency"] *= float(
-                    cp.sum(cp.square(amp_ff)) / cp.sum(cp.square(self.amp_ff))
+                    cp.sum(cp.square(amp_ff)) / self._get_incident_power()
                 )
 
     def _update_stats_dictionary(self, stats):

@@ -1351,3 +1351,50 @@ class TestPixel:
         restored = Pixel.resolve(FakeSLM(), pixel.pickle())
         np.testing.assert_allclose(restored.fill, pixel.fill)
         assert restored.reflectance == pixel.reflectance
+
+
+class TestBinarize:
+    """Tests for the binary amplitude encoding of a field."""
+
+    def test_binarize(self, subtests):
+        x = np.arange(4096)
+        carrier = 2 * np.pi * x / 16.37
+
+        def first_order(mask):
+            return np.mean(mask * np.exp(-1j * carrier))
+
+        with subtests.test("a uniform field is on where the cosine of its phase is positive"):
+            mask = toolbox.binarize(carrier)
+            assert mask.dtype == np.uint8
+            np.testing.assert_array_equal(mask, np.cos(carrier) > 0)
+            assert abs(first_order(mask)) ** 2 == pytest.approx(1 / np.pi**2, rel=3e-2)
+
+        with subtests.test("the first order follows the amplitude and the phase"):
+            full = first_order(toolbox.binarize(carrier))
+            for amplitude, phase in ((0.3, 0), (0.7, 1.0), (1, -2.0)):
+                order = first_order(toolbox.binarize(carrier + phase, np.full(x.shape, amplitude)))
+                assert abs(order / full) == pytest.approx(amplitude, abs=0.06)
+                assert np.angle(order / full) == pytest.approx(phase, abs=0.1)
+
+        with subtests.test("zero amplitude is off, and an amplitude past one is full"):
+            assert not np.any(toolbox.binarize(carrier, np.zeros(x.shape)))
+            np.testing.assert_array_equal(
+                toolbox.binarize(carrier, np.full(x.shape, 1.2)), toolbox.binarize(carrier)
+            )
+
+    def test_binarize_amplitude(self, subtests):
+        """An amplitude alone is diffused into a mask."""
+        with subtests.test("the fraction of elements which are on follows the amplitude"):
+            for amplitude in (0.1, 0.5, 0.83):
+                mask = toolbox.binarize(amplitude=np.full((128, 128), amplitude))
+                assert mask.dtype == np.uint8 and set(np.unique(mask)) <= {0, 1}
+                assert mask.mean() == pytest.approx(amplitude, abs=0.01)
+
+        with subtests.test("the local fraction follows a ramp"):
+            ramp = np.tile(np.linspace(0, 1, 256), (64, 1))
+            blocks = toolbox.binarize(amplitude=ramp).reshape(64, 8, 32).mean(axis=(0, 2))
+            np.testing.assert_allclose(blocks, ramp.reshape(64, 8, 32).mean(axis=(0, 2)), atol=0.02)
+
+        with subtests.test("zero is off, one is on, and values beyond are clipped"):
+            assert not np.any(toolbox.binarize(amplitude=np.full((16, 16), -0.5)))
+            assert np.all(toolbox.binarize(amplitude=np.full((16, 16), 1.5)))

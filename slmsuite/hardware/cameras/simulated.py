@@ -40,8 +40,18 @@ class SimulatedCamera(Camera):
     which may also require additional padding (computed automatically upon initialization) for
     sufficient resolution.
 
+    With ``plane="nearfield"``, the camera images the SLM in place of its farfield: the
+    field leaving the SLM passes the :attr:`pupil` of the imaging system and lands on the
+    camera through an affine transformation of the SLM's pixels.
+
     Attributes
     ----------
+    plane : str
+        ``"farfield"`` or ``"nearfield"``: the plane of the SLM which the camera sees.
+    pupil : float OR None
+        Radius of the aperture of a nearfield camera's imaging system in the ``"kxy"``
+        basis, centered on the diffraction order which the optics follow. ``None``
+        passes the whole first Nyquist zone.
     grid : (numpy.ndarray, numpy.ndarray)
         Pixel column/row number (``x_grid``, ``y_grid``) in the ``"ij"`` basis used for
         far-field interpolation.
@@ -82,11 +92,21 @@ class SimulatedCamera(Camera):
 
     """
 
-    _pickle: ClassVar[list] = [*Camera._pickle, "gain", "M", "b", "_noise_spec"]
+    _pickle: ClassVar[list] = [*Camera._pickle, "gain", "M", "b", "_noise_spec", "plane", "pupil"]
     _pickle_data: ClassVar[list] = [*Camera._pickle_data, "_aperture"]
 
     def __init__(
-        self, slm, resolution=None, M=None, b=None, noise=None, pitch_um=None, gain=1, **kwargs
+        self,
+        slm,
+        resolution=None,
+        M=None,
+        b=None,
+        noise=None,
+        pitch_um=None,
+        gain=1,
+        plane="farfield",
+        pupil=None,
+        **kwargs,
     ):
         """
         Initialize simulated camera.
@@ -107,9 +127,18 @@ class SimulatedCamera(Camera):
             are not available (e.g. :meth:`build_affine()` for certain units).
         gain : float
             Gain to emulate physical cameras while keeping the same values for exposure time.
+        plane : str
+            See :attr:`plane`.
+        pupil : float OR None
+            See :attr:`pupil`.
         **kwargs
             See :meth:`.Camera.__init__` for permissible options.
         """
+        if plane not in ("farfield", "nearfield"):
+            raise ValueError(f"Expected plane 'farfield' or 'nearfield'; got '{plane}'.")
+        self.plane = plane
+        self.pupil = pupil
+
         # Store a reference to the SLM: we need this to compute the far-field camera images.
         self._slm = slm
 
@@ -201,6 +230,9 @@ class SimulatedCamera(Camera):
         ``"knm"`` grid. Keyword arguments, if provided, are passed to :meth:`.build_affine()`
         to build ``M`` and ``b``.
 
+        For a nearfield camera, ``M`` and ``b`` place the camera on the SLM in place of
+        its k-space: they map SLM pixel indices ``(x, y)`` onto ``"ij"``.
+
         Parameters
         ----------
         M : array_like
@@ -231,7 +263,8 @@ class SimulatedCamera(Camera):
         self._supersample = (1, 1)
         self._knm_cam_super = None
         self._pixel_area = 1.0
-        self._pixel_power = self._pixel_power_key = None
+        self._pixel_patterns = {}
+        self._pixel_key = None
 
         if self._interpolate:
             self.M = M
@@ -240,6 +273,11 @@ class SimulatedCamera(Camera):
             # Affine transform the camera grid ("ij"->"kxy")
             self.grid = toolbox.transform_grid(self, M, b, direction="rev")
 
+        if self._interpolate and self.plane == "nearfield":
+            # The grid holds SLM pixel indices, which are the sampling coordinates.
+            self.knm_cam = cp.array([self.grid[1], self.grid[0]])
+            dknm = np.flip(np.linalg.inv(M), axis=0)
+        elif self._interpolate:
             # Fourier space must be sufficiently padded to resolve the camera pixels.
             dkxy = np.sqrt(
                 (self.grid[0][:2, :2] - self.grid[0][0, 0]) ** 2
@@ -279,6 +317,8 @@ class SimulatedCamera(Camera):
                     [self.shape_padded[1] * self._slm.pitch[0]],
                 ]
             )
+
+        if self._interpolate:
             self._supersample = tuple(
                 max(1, int(np.ceil(np.sqrt(np.sum(step**2))))) for step in np.flip(dknm.T, axis=0)
             )
@@ -413,10 +453,12 @@ class SimulatedCamera(Camera):
         # something clever here to use the existing Hologram's data.
 
         # Quantized phase
-        self._hologram.amp = cp.asarray(
-            self._slm.source["amplitude_sim"], dtype=self._hologram.dtype
-        )
+        amplitude = cp.asarray(self._slm.source["amplitude_sim"], dtype=self._hologram.dtype)
         display = cp.asarray(self._slm.display)
+        if self._slm.gamma_amplitude is not None:
+            levels = cp.asarray(self._slm.gamma_amplitude, dtype=self._hologram.dtype)
+            amplitude = amplitude * levels[display]
+        self._hologram.amp = amplitude
         phase = self._slm._display2phase(display, dtype=self._hologram.dtype)
         phase = (
             phase
@@ -426,57 +468,82 @@ class SimulatedCamera(Camera):
 
         self._hologram.reset_phase(phase)
 
+        pixel = self._slm.pixel
+        if self.plane == "nearfield":
+            # The farfield under the pixel, cut by the pupil, transforms back into the image.
+            ff = self._hologram.get_farfield(get=False)
+            if pixel is not None:
+                ff = ff * self._get_pixel_pattern(pixel, power=False)
+
+            if self.pupil is not None:
+                (ky, kx) = [
+                    (cp.arange(n) - n // 2) / (n * p)
+                    for (n, p) in zip(self.shape_padded, self._slm.pitch[::-1])
+                ]
+                ff = ff * (kx[None, :] ** 2 + ky[:, None] ** 2 <= self.pupil**2)
+
+            img = cp.abs(cp.fft.ifftshift(cp.fft.ifft2(cp.fft.ifftshift(ff), norm="ortho"))) ** 2
+            return self._sample(img, order=1, mode="constant")
+
         ff = self._hologram.get_farfield(get=False)
         intensity = cp.abs(ff) ** 2
 
         # A pixel model repeats the farfield in every Nyquist zone; without one, they are dark.
-        pixel = self._slm.pixel
         mode = "constant" if pixel is None else "grid-wrap"
-        if self._interpolate:
-            # Each pixel collects the mean over its footprint times the footprint's area;
-            # partially outside the k-space aperture, subsamples there return zero.
-            if self._knm_cam_super is not None:
-                (sv, su) = self._supersample
-                img = map_coordinates(intensity, self._knm_cam_super, order=0, mode=mode)
-                img = img.reshape(self._shape[0], sv, self._shape[1], su).mean(axis=(1, 3))
-            else:
-                img = map_coordinates(intensity, self.knm_cam, order=0, mode=mode)
-            img = img * self._pixel_area
-        else:
-            img = toolbox.unpad(intensity, self._shape)
+        img = self._sample(intensity, order=0, mode=mode)
 
         if pixel is not None:
-            img = img * self._get_pixel_power(pixel)
+            img = img * self._get_pixel_pattern(pixel)
 
         return img
 
-    def _get_pixel_power(self, pixel):
+    def _sample(self, intensity, order, mode):
         """
-        The power of the element pattern ``pixel`` on this camera's pixels, evaluated at
-        the spatial frequency each pixel sees less the tilt of the simulated wavefront.
+        An intensity on the padded grid, as this camera's pixels collect it: each the
+        mean over its footprint times the footprint's area. Outside of the grid,
+        ``mode`` applies, as :func:`scipy.ndimage.map_coordinates` takes it.
+        """
+        if not self._interpolate:
+            return toolbox.unpad(intensity, self._shape)
+        if self._knm_cam_super is None:
+            img = map_coordinates(intensity, self.knm_cam, order=order, mode=mode)
+        else:
+            (sv, su) = self._supersample
+            img = map_coordinates(intensity, self._knm_cam_super, order=order, mode=mode)
+            img = img.reshape(self._shape[0], sv, self._shape[1], su).mean(axis=(1, 3))
+        return img * self._pixel_area
+
+    def _get_pixel_pattern(self, pixel, power=True):
+        """
+        The element pattern ``pixel`` on this camera's pixels, evaluated at the spatial
+        frequency each pixel sees less the tilt of the simulated wavefront: its power or
+        its amplitude. A nearfield camera takes it on the whole farfield grid.
         """
         blaze = self._slm._get_source_blaze(sim=True)
         key = (pixel, *blaze)
-        if self._pixel_power_key != key:
-            if self._interpolate:
+        if self._pixel_key != key:
+            self._pixel_patterns = {}
+            self._pixel_key = key
+        if power not in self._pixel_patterns:
+            if self._interpolate and self.plane == "farfield":
                 kxy = cp.stack([cp.asarray(g) for g in self.grid])
             else:
-                kxy = cp.stack(
-                    [
-                        toolbox.unpad(g, self._shape)
-                        for g in cp.meshgrid(
-                            *[
-                                (cp.arange(n) - n // 2) / (n * p)
-                                for (n, p) in zip(self.shape_padded[::-1], self._slm.pitch)
-                            ]
-                        )
+                kxy = cp.meshgrid(
+                    *[
+                        (cp.arange(n) - n // 2) / (n * p)
+                        for (n, p) in zip(self.shape_padded[::-1], self._slm.pitch)
                     ]
                 )
-            power = pixel.power(kxy - cp.asarray(blaze)[:, None, None])
-            self._pixel_power = power.astype(cp.float32)
-            self._pixel_power_key = key
+                if self.plane == "farfield":
+                    kxy = [toolbox.unpad(k, self._shape) for k in kxy]
+                kxy = cp.stack(kxy)
+            kxy = kxy - cp.asarray(blaze)[:, None, None]
+            if power:
+                self._pixel_patterns[power] = pixel.power(kxy).astype(cp.float32)
+            else:
+                self._pixel_patterns[power] = pixel.amplitude(kxy).astype(cp.complex64)
 
-        return self._pixel_power
+        return self._pixel_patterns[power]
 
     def render(self):
         """

@@ -7,6 +7,7 @@ import warnings
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
+from PIL import Image
 from scipy.spatial import Voronoi, distance, voronoi_plot_2d
 
 from slmsuite._logging import make_logger
@@ -1037,6 +1038,49 @@ def imprint(
         raise ValueError(f"Unrecognized imprint operation {imprint_operation}.")
 
     return matrix
+
+
+# Binary encoding.
+
+
+def binarize(phase=None, amplitude=None):
+    r"""
+    Encodes a field as a binary mask, which a one-bit SLM displays as it is.
+
+    With a ``phase``, this is the binary amplitude hologram of
+    `Lee <https://doi.org/10.1364/AO.18.003661>`_: an element is on where
+    :math:`\cos\phi > \sqrt{1 - a^2}`. The field appears in the first order of whatever
+    carrier grating ``phase`` includes (see
+    :meth:`~slmsuite.holography.toolbox.phase.blaze`), holding at most
+    :math:`1/\pi^2` of the power.
+
+    With an ``amplitude`` alone, the mask is its Floyd-Steinberg error diffusion: the
+    local fraction of elements which are on follows the amplitude, so an imaging
+    system which does not resolve the elements images an intensity that follows its
+    square.
+
+    Parameters
+    ----------
+    phase : array_like OR None
+        Phase :math:`\phi` of the field in radians, carrier included.
+    amplitude : array_like OR None
+        Amplitude :math:`a` of the field, clipped to :math:`[0, 1]`. ``None`` is
+        uniform, at 1. Alone, it is of shape ``(h, w)``, and is rounded to 256 levels
+        and diffused on the host.
+
+    Returns
+    -------
+    numpy.ndarray OR cupy.ndarray
+        ``uint8`` mask of the shape and backend of the input.
+    """
+    xp = get_array_module(amplitude if phase is None else phase)
+    if phase is None:
+        levels = np.rint(255 * np.clip(as_numpy(amplitude), 0, 1)).astype(np.uint8)
+        return as_backend(np.array(Image.fromarray(levels).convert("1"), dtype=np.uint8), xp)
+    if amplitude is None:
+        return (xp.cos(phase) > 0).astype(xp.uint8)
+    amplitude = xp.clip(xp.asarray(amplitude), 0, 1)
+    return (xp.cos(phase) > xp.sqrt(1 - amplitude**2)).astype(xp.uint8)
 
 
 # Vector helper functions.

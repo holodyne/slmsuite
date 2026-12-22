@@ -832,6 +832,72 @@ class TestSimulatePixel:
             np.testing.assert_allclose(tiled[:, : w // 2], tiled[:, w // 2 :], rtol=1e-5)
             np.testing.assert_allclose(tiled[: h // 2], tiled[h // 2 :], rtol=1e-5)
 
+    def test_render_amplitude(self, subtests):
+        """Levels with an amplitude render as the source scaled by it."""
+        rng = np.random.default_rng(0)
+        mask = rng.integers(0, 2, (96, 128))
+
+        binary = SimulatedSLM((128, 96), pitch_um=(12, 8), bitdepth=1, pixel=(0.9, 0.8))
+        binary.gamma_amplitude = (0, 1)
+        binary.set_phase(mask.astype(binary.dtype))
+
+        masked = SimulatedSLM((128, 96), pitch_um=(12, 8), pixel=(0.9, 0.8))
+        masked.source["amplitude_sim"] = masked.xp.asarray(mask, dtype=np.float32)
+
+        with subtests.test("a mask of off and on levels renders as a masked source"):
+            np.testing.assert_allclose(
+                as_numpy(SimulatedCamera(binary).render()),
+                as_numpy(SimulatedCamera(masked).render()),
+                rtol=1e-4,
+                atol=1e-9,
+            )
+
+        with subtests.test("the amplitude of a level scales the power"):
+            binary.gamma_amplitude = (0, 0.5)
+            binary.set_phase(np.ones((96, 128), dtype=binary.dtype))
+            dim = as_numpy(SimulatedCamera(binary).render()).sum()
+            binary.gamma_amplitude = (0, 1)
+            assert dim / as_numpy(SimulatedCamera(binary).render()).sum() == pytest.approx(0.25)
+
+    def test_render_nearfield(self, subtests):
+        """A nearfield camera images the SLM through its pupil and an affine."""
+        slm = SimulatedSLM((128, 96), pitch_um=(12, 8))
+        (y, x) = np.indices(slm.shape)
+        block = (x >= 40) & (x < 72) & (y >= 30) & (y < 50)
+        slm.set_phase(np.where(block, 0, np.pi * ((x + y) % 2)).astype(np.float32))
+
+        with subtests.test("pixel for pixel, the image is the undiffracted light"):
+            image = as_numpy(
+                SimulatedCamera(slm, plane="nearfield", pupil=0.2 / slm.pitch[0]).render()
+            )
+            assert image[40, 56] == pytest.approx(1, abs=0.05)
+            assert image[80, 100] < 1e-3
+
+        with subtests.test("without a pupil the image is the source"):
+            image = as_numpy(SimulatedCamera(slm, plane="nearfield").render())
+            np.testing.assert_allclose(image, 1, rtol=1e-4)
+
+        (M, b) = (np.array([[1.5, 0.2], [-0.2, 1.5]]), np.array([30.0, 40.0]))
+        cam = SimulatedCamera(
+            slm, (260, 220), M=M, b=b, plane="nearfield", pupil=0.2 / slm.pitch[0]
+        )
+        image = as_numpy(cam.render())
+
+        with subtests.test("the affine places the image"):
+            (j, i) = np.indices(image.shape)
+            centroid = np.array([np.sum(i * image), np.sum(j * image)]) / image.sum()
+            np.testing.assert_allclose(centroid, M @ [55.5, 39.5] + b, atol=0.05)
+
+        with subtests.test("the affine conserves the power"):
+            direct = as_numpy(
+                SimulatedCamera(slm, plane="nearfield", pupil=0.2 / slm.pitch[0]).render()
+            )
+            assert image.sum() == pytest.approx(direct.sum(), rel=1e-3)
+
+        with subtests.test("an unknown plane raises"):
+            with pytest.raises(ValueError, match="plane"):
+                SimulatedCamera(slm, plane="image")
+
     def test_render_follows_the_incident_tilt(self, subtests):
         """The element pattern is centered on the incident beam, not on the optical axis."""
         (fs, kxy) = self._blazed()
