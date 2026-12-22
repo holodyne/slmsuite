@@ -115,6 +115,7 @@ class SegmentedSLM(SLM):
         )
 
         # Frames go to the parent's frame memory, when it has one.
+        self.frame_memory = parent.frame_memory
         self.frame_count = parent.frame_count
 
         # Load source data from the parent SLM when available.

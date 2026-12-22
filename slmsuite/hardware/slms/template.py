@@ -172,7 +172,8 @@ class Template(SLM):
     # def _set_frame_hw(self, display, frame):
     #     r"""
     #     Stores integer data in frame ``frame`` of the frame memory without displaying it.
-    #     Set :attr:`frame_count` to the number of frames when opening the SLM.
+    #     Set :attr:`frame_count` to the number of frames when opening the SLM, and
+    #     :attr:`frame_memory` to ``False`` if this SLM turns out to have no memory.
     #     See :meth:`.SLM._set_frame_hw`.
     #     """
     #     raise NotImplementedError("This SLM does not have hardware frame memory.")

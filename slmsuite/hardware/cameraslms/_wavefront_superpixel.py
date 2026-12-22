@@ -1590,12 +1590,10 @@ class _WavefrontCalibrationSuperpixel:
         #     )
         #     offset += dx * kx * grid_x + dy * ky * grid_y
 
-        # Fill in the reference pixel with surrounding data.
+        # The reference superpixel is the zero of phase; its slope comes from its neighbors.
+        offset[nyref, nxref] = 0
         real = np.cos(offset)
         imag = np.sin(offset)
-
-        average_neighbors(real)
-        average_neighbors(imag)
 
         average_neighbors(kx)
         average_neighbors(ky)

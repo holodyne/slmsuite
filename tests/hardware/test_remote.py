@@ -347,7 +347,7 @@ class TestRemoteSLM:
 
         with subtests.test("a server without frame memory leaves the frames on the client"):
             remote = RemoteSLM(name="test_slm", host=HOST, port=port)
-            assert remote.frame_count is None
+            assert remote.frame_count is None and not remote.frame_memory
             remote.set_frame(0, blaze(remote, vector=(0.01, 0)))
             remote.set_phase(None, settle=False)
             flat = as_numpy(remote.display).copy()
@@ -356,12 +356,12 @@ class TestRemoteSLM:
 
         with subtests.test("a server with frame memory stores and displays the frames"):
             calls = []
-            slm.frame_count = 4
+            (slm.frame_memory, slm.frame_count) = (True, 4)
             slm._set_frame_hw = lambda display, frame: calls.append(("store", frame))
             slm._set_phase_frame_hw = lambda frame, repeat=1: calls.append(("show", frame, repeat))
             try:
                 remote = RemoteSLM(name="test_slm", host=HOST, port=port)
-                assert remote.frame_count == 4
+                assert remote.frame_count == 4 and remote.frame_memory
                 remote.set_frame(3, None)
                 assert remote.set_phase(frame=3, settle=False) is None
                 assert remote.phase is None
@@ -369,7 +369,7 @@ class TestRemoteSLM:
                 with pytest.raises(IndexError, match="4 frames"):
                     remote.set_frame(4, None)
             finally:
-                slm.frame_count = None
+                (slm.frame_memory, slm.frame_count) = (False, None)
                 del slm._set_frame_hw, slm._set_phase_frame_hw
 
 

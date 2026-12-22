@@ -606,6 +606,141 @@ class TestHologram:
             power = np.square(np.abs(_np(h.get_farfield())))
             assert power[20, 20] + power[40, 40] > 0.5 * np.sum(power)
 
+    def test_flat_top(self, subtests):
+        _require_cg()
+        from slmsuite.holography.algorithms import ComplexMSELoss
+
+        # A 24 px square, off center, with a dark border and a free region beyond.
+        y, x = np.indices((128, 128))
+
+        def box(half):
+            return (np.abs(x - 84) <= half) & (np.abs(y - 60) <= half)
+
+        target = np.full((128, 128), np.nan, dtype=np.float32)
+        target[box(20)] = 0
+        target[box(12)] = 1
+        yy, xx = np.indices((64, 64)) - 32
+        amp = np.exp(-(xx**2 + yy**2) / (2 * 12.0**2))
+
+        def farfield(h):
+            return _np(h.get_farfield())[box(9)]
+
+        with subtests.test("transport_phase lands the source power evenly in the target"):
+            flatness = {}
+            for start in ("transport_phase", "quadratic_phase"):
+                h = Hologram(target=target, amp=amp, slm_shape=(64, 64))
+                h.reset_phase(**{start: True})
+                power = np.square(np.abs(_np(h.get_farfield())))
+                assert np.sum(power[box(12)]) > 0.7 * np.sum(power)
+                inner = np.square(np.abs(farfield(h)))
+                flatness[start] = np.std(inner) / np.mean(inner)
+            assert flatness["transport_phase"] < 0.5 * flatness["quadratic_phase"]
+
+        with subtests.test("a flat target phase is reached, a free one is not flat"):
+            spread = {}
+            for phase in (0, None):
+                h = Hologram(target=target, amp=amp, slm_shape=(64, 64))
+                h.reset_phase(quadratic_phase=True)
+                loss = ComplexMSELoss(efficiency=None, phase=phase)
+                h.optimize(method="CG", maxiter=300, verbose=False, loss=loss)
+                field = farfield(h)
+                spread[phase] = np.std(np.angle(field * np.conj(np.sum(field))))
+                power = np.square(np.abs(field))
+                assert np.std(power) / np.mean(power) < 0.1
+            assert spread[0] < 0.05 < spread[None]
+
+        with subtests.test("a target phase array is followed up to a global phase"):
+            ramp = (0.02 * (x - 84) ** 2).astype(np.float32)
+            h = Hologram(target=target, amp=amp, slm_shape=(64, 64))
+            h.reset_phase(quadratic_phase=True)
+            loss = ComplexMSELoss(efficiency=None, phase=ramp)
+            h.optimize(method="CG", maxiter=300, verbose=False, loss=loss)
+            field = farfield(h) * np.exp(-1j * ramp[box(9)])
+            assert np.std(np.angle(field * np.conj(np.sum(field)))) < 0.05
+
+        with subtests.test("efficiency sets the power requested in the defined pixels"):
+            for efficiency in (0.3, 0.6):
+                h = Hologram(target=target, amp=amp, slm_shape=(64, 64))
+                h.reset_phase(transport_phase=True)
+                loss = ComplexMSELoss(efficiency=efficiency)
+                h.optimize(method="CG", maxiter=300, verbose=False, loss=loss)
+                power = np.square(np.abs(_np(h.get_farfield())))
+                assert abs(np.sum(power[box(12)]) / np.sum(power) - efficiency) < 0.05
+
+        with subtests.test("levels are optimized through and returned"):
+            levels = 2 * np.pi * np.array([0, 0.02, 0.1, 0.3, 0.35, 0.6, 0.8], dtype=np.float32)
+            flatness = {}
+            for aware in (False, True):
+                h = Hologram(target=target, amp=amp, slm_shape=(64, 64))
+                h.reset_phase(transport_phase=True)
+                loss = ComplexMSELoss(efficiency=0.8)
+                h.optimize(method="CG", maxiter=300, verbose=False, loss=loss)
+                h.optimize(
+                    method="CG",
+                    maxiter=300,
+                    verbose=False,
+                    loss=loss,
+                    phase_levels=levels if aware else None,
+                )
+                phase = _np(h.get_phase())
+                shown = levels[np.argmax(np.cos(phase[..., None] - levels), axis=-1)]
+                if aware:
+                    assert np.allclose(np.exp(1j * phase), np.exp(1j * shown), atol=1e-4)
+                h.reset_phase(shown)
+                power = np.square(np.abs(farfield(h)))
+                flatness[aware] = np.std(power) / np.mean(power)
+            assert flatness[True] < 0.75 * flatness[False]
+
+        with subtests.test("the loss is finite without overlap and follows a reassigned phase"):
+            field = torch.zeros((8, 8), dtype=torch.complex64)
+            field[0, 0] = 1
+            goal = torch.full((8, 8), torch.nan)
+            goal[4:, 4:] = 0.25
+            loss = ComplexMSELoss(efficiency=None, phase=0)
+            assert torch.isfinite(loss(field.requires_grad_(), goal))
+            goal[0, 0] = 0.25
+            ramp = np.linspace(0, 3, 64, dtype=np.float32).reshape(8, 8)
+            loss = ComplexMSELoss(phase=ramp)
+            first = float(loss(torch.ones((8, 8), dtype=torch.complex64) / 8, goal))
+            loss.phase = 2 * ramp
+            assert float(loss(torch.ones((8, 8), dtype=torch.complex64) / 8, goal)) != first
+
+        with subtests.test("the gradient is finite when the defined pixels are dark"):
+            for phase in (None, 0):
+                field = torch.zeros((8, 8), dtype=torch.complex64)
+                field[0, 0] = 1
+                goal = torch.full((8, 8), torch.nan)
+                goal[4:, 4:] = 0.25
+                ComplexMSELoss(efficiency=None, phase=phase)(
+                    field.requires_grad_(), goal
+                ).backward()
+                assert torch.all(torch.isfinite(torch.view_as_real(field.grad)))
+
+        with subtests.test("only a sum or a mean is a loss"):
+            for reduction in ("none", "median"):
+                with pytest.raises(ValueError, match="reduction"):
+                    ComplexMSELoss(reduction=reduction)
+
+        with subtests.test("a preconditioner argument overrides the flag of the other"):
+            h = Hologram(target=target, amp=amp, slm_shape=(64, 64))
+            phases = {}
+            for name in ("transport_phase", "quadratic_phase"):
+                h.flags.clear()
+                h.reset_phase(**{name: True})
+                phases[name] = _np(h.phase).copy()
+            for name, other in (tuple(phases), tuple(phases)[::-1]):
+                h.flags.clear()
+                h.flags[other] = True
+                h.reset_phase(**{name: True})
+                np.testing.assert_array_equal(_np(h.phase), phases[name])
+
+        with subtests.test("transport_phase refuses what it cannot map"):
+            h = Hologram(target=target, amp=amp, slm_shape=(64, 64))
+            with pytest.raises(ValueError, match="not both"):
+                h.reset_phase(transport_phase=True, quadratic_phase=True)
+            with pytest.raises(ValueError, match="with power"):
+                Hologram(target=(64, 64)).reset_phase(transport_phase=True)
+
     def test_remove_vortices(self):
         # Flat-top target, which GS fills with vortices.
         target = np.zeros((128, 128), dtype=np.float32)
@@ -2359,6 +2494,37 @@ class TestFeedbackHologram:
                     target_ij_roi=self.ROI,
                     cameraslm=_StubCameraSLM(self.CAM_SHAPE, calibrated=False),
                 )
+
+    def test_phase_levels_from_slm(self):
+        _require_cg()
+        from slmsuite.hardware.slms.simulated import SimulatedSLM
+        from slmsuite.holography.algorithms import ComplexMSELoss
+        from slmsuite.misc.xp import as_numpy
+
+        # Eight uneven levels and a source phase correction that the SLM adds before rounding.
+        y, x = np.indices((64, 64)) - 32
+        slm = SimulatedSLM((64, 64), bitdepth=3)
+        slm.set_gamma([0, 0.02, 0.1, 0.3, 0.35, 0.6, 0.8, 0.9])
+        slm.source["amplitude"] = slm.xp.asarray(np.exp(-(x**2 + y**2) / 288), dtype=np.float32)
+        slm.source["phase"] = slm.xp.asarray(0.002 * (x**2 - y**2) + 0.3, dtype=np.float32)
+
+        y, x = np.indices((128, 128))
+        target = np.full((128, 128), np.nan, dtype=np.float32)
+        target[(np.abs(x - 84) <= 20) & (np.abs(y - 60) <= 20)] = 0
+        target[(np.abs(x - 84) <= 12) & (np.abs(y - 60) <= 12)] = 1
+
+        h = FeedbackHologram((128, 128), cameraslm=_StubCameraSLM(slm=slm))
+        Hologram.set_target(h, target)  # In the hologram's own basis.
+        h.reset_phase(transport_phase=True)
+        loss = ComplexMSELoss(efficiency=0.8)
+        h.optimize(method="CG", maxiter=100, verbose=False, loss=loss)
+        h.optimize(method="CG", maxiter=100, verbose=False, loss=loss, phase_levels=True)
+
+        # The phase the SLM rounds is the hologram's plus the correction: already on its levels.
+        phase = h.get_phase()
+        shown = _np(phase) + as_numpy(slm._get_source_phase())
+        realized = as_numpy(slm._gray2phase(slm.xp.asarray(slm.set_phase(phase, settle=False))))
+        assert np.allclose(np.exp(1j * realized), np.exp(1j * shown), atol=1e-3)
 
     def test_set_target(self, subtests):
         (full, sub, _, _) = self._pair()

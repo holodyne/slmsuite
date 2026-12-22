@@ -124,6 +124,10 @@ class SLM(_Common, ABC):
         on :attr:`xp`. This is the data that is actually displayed by the bit-limited
         hardware. If wavefront calibration (`phase_correct=True`) is used, this includes
         the calibration data. ``None`` while hardware frame memory is displayed.
+    frame_memory : bool
+        Whether :meth:`set_frame` stores to the memory of the hardware or, if ``False``,
+        to the host. Defaults to whether the driver implements frame memory; a driver whose
+        hardware may lack it sets this per instance.
     frame_count : int OR None
         Number of frames in the frame memory, set by drivers which know it; frames are
         numbered ``0`` to ``frame_count - 1``. ``None`` if unbounded or unknown, as for
@@ -163,6 +167,7 @@ class SLM(_Common, ABC):
         "settle_time_s",
         "wav_um",
         "wav_design_um",
+        "frame_memory",
         "frame_count",
         "phase_scaling",
         "aperture",
@@ -317,11 +322,12 @@ class SLM(_Common, ABC):
         self._set_phase_hw_block = "block" in self._set_phase_hw_args
         self._set_phase_hw_execute = "execute" in self._set_phase_hw_args
 
-        # Frames stored by set_frame() on an SLM without hardware frame memory.
         hooks = ("_set_frame_hw", "_set_phase_frame_hw")
-        if len({getattr(type(self), hook) is getattr(SLM, hook) for hook in hooks}) > 1:
+        implemented = [getattr(type(self), hook) is not getattr(SLM, hook) for hook in hooks]
+        if any(implemented) != all(implemented):
             raise TypeError(f"An SLM with frame memory implements both {hooks[0]} and {hooks[1]}.")
-        self._frames = {}
+        self.frame_memory = all(implemented)
+        self._frames = {}  # Frames held on the host, without frame memory.
         self.frame_count = None
         self._memory_displayed = False
 
@@ -1089,9 +1095,10 @@ class SLM(_Common, ABC):
         """
         **(Not supported by this SLM.)**
         Low-level hardware interface to display frames stored by :meth:`_set_frame_hw`.
-        Subclasses with hardware frame memory implement both; other SLMs hold frames on
-        the host and display them through :meth:`_set_phase_hw`. Accepts the ``execute``,
-        ``block`` and other keyword arguments of the subclass's :meth:`_set_phase_hw`.
+        Subclasses with hardware frame memory implement both; without :attr:`frame_memory`,
+        frames are held on the host and displayed through :meth:`_set_phase_hw`. Accepts
+        the ``execute``, ``block`` and other keyword arguments of the subclass's
+        :meth:`_set_phase_hw`.
 
         Parameters
         ----------
@@ -1425,15 +1432,14 @@ class SLM(_Common, ABC):
             if frame.ndim == 0:
                 frame = int(frame)
 
-            try:
+            if self.frame_memory:
                 self._set_phase_frame_hw(frame, repeat, **kwargs)
                 self._memory_displayed = True
-            except NotImplementedError:
-                # Without hardware frame memory, display the copy held on the host.
+            else:
                 if repeat != 1 or np.ndim(frame):
-                    raise ValueError("This SLM displays one stored frame at a time.") from None
+                    raise ValueError("This SLM displays one stored frame at a time.")
                 if frame not in self._frames:
-                    raise IndexError(f"Frame {frame} has not been stored.") from None
+                    raise IndexError(f"Frame {frame} has not been stored.")
                 (stored_phase, stored_display) = self._frames[frame]
                 self.xp.copyto(self._phase, stored_phase)
                 self.xp.copyto(self._display, stored_display)
@@ -1518,16 +1524,17 @@ class SLM(_Common, ABC):
         stored = []
         try:
             for phase in phases:
-                self._phase = self.xp.empty_like(held[0])
-                self._display = self.xp.empty_like(held[1])
+                if not (stored and self.frame_memory):  # Hardware memory keeps no phase.
+                    self._phase = self.xp.empty_like(held[0])
+                self._display = self.xp.zeros_like(held[1])  # Formatters may skip a margin.
                 display = self._phase2display(phase, phase_correct)
                 stored.append((self._phase, display))
         finally:
             (self._phase, self._display) = held
 
-        try:
+        if self.frame_memory:
             self._set_frames_hw([display for (_, display) in stored], frames)
-        except NotImplementedError:
+        else:
             self._frames.update(zip(frames, stored))
 
     # File saving methods

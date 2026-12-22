@@ -1272,6 +1272,21 @@ class TestFourierSLM:
                 deviation = np.angle(delta * np.conj(piston) / np.abs(piston))
                 assert np.max(np.abs(deviation)) < 1e-3
 
+        with subtests.test("the reference superpixel is the zero of phase"):
+            data = ramp_data((0, 0))
+            data["phase"] += 1
+            (nx, ny) = (data["nxref"], data["nyref"])
+            data["phase"][ny, nx] = 2.5  # Never measured.
+            fs.calibrations["wavefront_superpixel"] = data
+            phase = as_numpy(
+                fs.wavefront_calibration_superpixel_process(
+                    smooth=False, remove_blaze=False, remove_background=False, apply=False, plot=0
+                )["phase"]
+            )
+            center = [int((n + 0.5) * superpixel_size) for n in (ny, nx)]
+            step = phase[center[0], center[1] + superpixel_size] - phase[center[0], center[1]]
+            assert np.angle(np.exp(1j * step)) == pytest.approx(1, abs=1e-5)
+
         with subtests.test("a failed fit reads as zero r2, not NaN"):
             data = ramp_data((0.013, 0.021))
             data["r2_fit"][holes[0][1], holes[0][0]] = np.nan
