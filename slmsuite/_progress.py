@@ -37,6 +37,9 @@ class _Reporter:
         self._closed = False
         self._report("start")
 
+    def __len__(self):
+        return self.total
+
     def __iter__(self):
         try:
             for item in self.iterable:

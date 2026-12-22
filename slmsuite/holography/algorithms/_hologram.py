@@ -11,19 +11,93 @@ logger = make_logger(__name__)
 if torch is not None:
 
     class ComplexMSELoss(torch.nn.modules.loss._Loss):
+        r"""
+        Squared error between the farfield and the target over the defined target pixels.
+
+        Undefined (``nan``) target pixels, such as an MRAF noise region, carry no error.
+        The error is summed over the defined pixels by default.
+
+        Parameters
+        ----------
+        efficiency : float OR None
+            Fraction of the farfield power requested in the defined pixels: the unit-norm
+            target is scaled by :math:`\sqrt{\eta}` and the remaining power is left to the
+            undefined pixels. ``None`` leaves the scale free, comparing the shape of the
+            farfield over the defined pixels with that of the target; nothing then holds
+            the power in the defined pixels, which settles at what the constraints allow.
+        phase : array_like OR float OR None
+            Target farfield phase in radians, up to a global phase: an array of the shape
+            of the target, or a scalar for a flat phase.
+            ``None`` compares amplitudes only, leaving the farfield phase free.
+            A phase constraint bounds the reachable efficiency; requesting more
+            costs uniformity.
+
+        Raises
+        ------
+        ValueError
+            If ``efficiency`` is out of range, or ``reduction`` is not ``"sum"`` or ``"mean"``.
+        """
+
         __constants__: ClassVar[list[str]] = ["reduction"]
 
-        def __init__(self, size_average=None, reduce=None, reduction: str = "mean") -> None:
+        def __init__(
+            self, size_average=None, reduce=None, reduction: str = "sum", efficiency=1, phase=None
+        ) -> None:
             super().__init__(size_average, reduce, reduction)
+            if efficiency is not None and not 0 < efficiency <= 1:
+                raise ValueError("efficiency must be in (0, 1], or None.")
+            if self.reduction not in ("sum", "mean"):
+                raise ValueError(f"reduction must be 'sum' or 'mean'; got '{self.reduction}'.")
+            self.efficiency = efficiency
+            self.phase = phase
+
+        @property
+        def phase(self):
+            return self._phase
+
+        @phase.setter
+        def phase(self, phase):
+            self._phase = phase
+            self._phasor = None
 
         def forward(self, input, target):
-            input_abs = torch.abs(input)
-            defined = ~torch.isnan(target)  # Undefined (MRAF) target pixels carry no error.
-            return torch.nn.functional.mse_loss(
-                (input_abs / Hologram._norm(input_abs, torch))[defined],
-                target[defined],
-                reduction=self.reduction,
-            )
+            # Undefined pixels are zeroed in both the farfield and the target.
+            defined = ~torch.isnan(target)
+            target = torch.nan_to_num(target)
+            tiny = torch.finfo(target.dtype).tiny
+            scope = input
+            input = torch.where(defined, input, 0)
+            if self.efficiency is None:
+                scope = input
+            # Clamped under the root, whose gradient is infinite at zero.
+            power = torch.sum(torch.square(torch.abs(scope)))
+            input = input / torch.sqrt(torch.clamp(power, min=tiny))
+
+            if self.phase is None:
+                input = torch.abs(input)
+                overlap = torch.sum(target * input)
+            else:
+                if np.ndim(self.phase) > 0:
+                    stale = self._phasor is None or self._phasor.device != input.device
+                    if stale or self._phasor.dtype != input.dtype:
+                        phase = torch.as_tensor(self.phase, device=input.device)
+                        self._phasor = torch.exp(-1j * phase).to(input.dtype)
+                    input = input * self._phasor
+                overlap = torch.sum(target * input)
+                # Rotate by the best global phase.
+                input = input * torch.sgn(torch.conj(overlap))
+                overlap = torch.abs(overlap)
+
+            if self.efficiency is None:
+                target = target * overlap / torch.clamp(torch.sum(torch.square(target)), min=tiny)
+            elif self.efficiency != 1:
+                target = target * np.sqrt(self.efficiency)
+
+            error = torch.sum(torch.square(torch.abs(input - target)))
+            if self.reduction == "mean":
+                # A complex error counts its real and imaginary parts.
+                error = error / (torch.sum(defined) * (1 if self.phase is None else 2))
+            return error
 
     class MaxUniformLoss(torch.nn.modules.loss._Loss):
         __constants__: ClassVar[list[str]] = ["reduction"]
@@ -583,13 +657,47 @@ class Hologram(_HologramStats, _Loggable):
             copy=(False if np.__version__[0] == "1" else None),
         )
 
+    def _get_transport_initial_phase(self):
+        """
+        Analytically guesses a phase pattern that maps the source onto the target by ray
+        transport along each axis: the cumulative power of the source along x (y) is
+        deflected to where the target holds the same cumulative power.
+        """
+        if self.target is None or np.ndim(self.target) != 2:
+            raise NotImplementedError("transport_phase needs a 2D target.")
+        target = np.square(np.nan_to_num(as_numpy(self.target)))
+        if not np.any(target):
+            raise ValueError("transport_phase needs a target with power.")
+
+        if np.ndim(self.amp) == 0:
+            power = np.ones(self.slm_shape)
+        else:
+            power = np.square(as_numpy(self.amp))
+
+        phase = []
+        for axis in (0, 1):
+            # Cumulative power at the center of each pixel.
+            source = np.sum(power, axis=axis)
+            source = (np.cumsum(source) - source / 2) / np.sum(source)
+            goal = np.sum(target, axis=axis)
+            goal = (np.cumsum(goal) - goal / 2) / np.sum(goal)
+
+            # Deflection of each SLM pixel, in cycles per pixel, integrated to a phase.
+            n = goal.size
+            deflection = np.interp(source, goal, (np.arange(n) - n / 2) / n)
+            phase.append(2 * np.pi * np.cumsum(deflection))
+
+        return cp.array(phase[0][np.newaxis, :] + phase[1][:, np.newaxis], dtype=self.dtype)
+
     def _get_random_phase(self):
         if cp == np:  # numpy does not support `dtype=`
             return np.random.uniform(-np.pi, np.pi, self.phase.shape).astype(self.dtype)
         else:
             return cp.random.uniform(-np.pi, np.pi, self.phase.shape, dtype=self.dtype)
 
-    def reset_phase(self, custom_phase=None, random_phase=None, quadratic_phase=None):
+    def reset_phase(
+        self, custom_phase=None, random_phase=None, quadratic_phase=None, transport_phase=None
+    ):
         r"""
         Resets the hologram
         to a provided phase,
@@ -606,8 +714,8 @@ class Hologram(_HologramStats, _Loggable):
             Sets the phase to uniformly random phase, scaled to :math:`2\pi`.
             Setting ``random_phase`` to a fraction of 1 likewise scales the randomness.
             If ``None``, looks for ``"random_phase"`` in :attr:`flags` and defaults to
-            ``True`` (full :math:`2\pi`) if ``quadratic_phase`` is ``False``.
-            This adds with the ``quadratic_phase`` parameter.
+            ``True`` (full :math:`2\pi`) if ``quadratic_phase`` and ``transport_phase``
+            are ``False``. This adds with those parameters.
         quadratic_phase : bool OR float OR None
             We can also precondition the phase analytically (with a lens and blaze)
             to roughly the size of the target hologram, according to the first and
@@ -620,6 +728,15 @@ class Hologram(_HologramStats, _Loggable):
             If ``None``, looks for ``"quadratic_phase"`` in :attr:`flags`.
             If a ``float`` is provided, the size of the beam in the
             farfield is scaled accordingly.
+            This feature is ignored if ``custom_phase`` is not ``None``.
+        transport_phase : bool OR None
+            Preconditions the phase to redistribute the source power into the target by
+            ray transport, separately along each axis: a smooth phase that lands the
+            power where the target wants it, where ``quadratic_phase`` only matches
+            the target's position and size. Suited to targets of one connected
+            region, such as flat-top beams.
+            If ``None``, looks for ``"transport_phase"`` in :attr:`flags`.
+            Cannot be combined with ``quadratic_phase``.
             This feature is ignored if ``custom_phase`` is not ``None``.
         """
         if self.phase is None:
@@ -637,6 +754,12 @@ class Hologram(_HologramStats, _Loggable):
 
             cp.copyto(self.phase, custom_phase)
         else:
+            # An argument takes precedence over the flag of the other preconditioner.
+            if quadratic_phase and transport_phase is None:
+                transport_phase = False
+            if transport_phase and quadratic_phase is None:
+                quadratic_phase = False
+
             # Parse quadratic_phase
             if quadratic_phase is None:
                 if "quadratic_phase" in self.flags:
@@ -644,18 +767,26 @@ class Hologram(_HologramStats, _Loggable):
                 else:
                     quadratic_phase = False
 
+            # Parse transport_phase
+            if transport_phase is None:
+                transport_phase = self.flags.get("transport_phase", False)
+            if transport_phase and quadratic_phase:
+                raise ValueError("Use one of transport_phase and quadratic_phase, not both.")
+
             # Parse random_phase
             if random_phase is None:
                 if "random_phase" in self.flags:
                     random_phase = self.flags["random_phase"]
                 else:
-                    random_phase = not bool(quadratic_phase)
+                    random_phase = not (bool(quadratic_phase) or bool(transport_phase))
 
             self.phase.fill(0)
 
             # Reset phase to random if no custom_phase is given.
             if quadratic_phase:  # Analytic
                 self.phase += self._get_quadratic_initial_phase(quadratic_phase)
+            if transport_phase:  # Analytic
+                self.phase += self._get_transport_initial_phase()
             if random_phase:  # Random
                 self.phase += random_phase * self._get_random_phase()
 
@@ -1271,9 +1402,19 @@ class Hologram(_HologramStats, _Loggable):
               `interoperability <https://docs.cupy.dev/en/stable/user_guide/interoperability.html#pytorch>`_.
 
               The objective ``loss`` is expected to be a :class:`torch.nn.Module`
-              and defaults to a complex variant of ``torch.nn.MSELoss()`` that skips
+              and defaults to :class:`~slmsuite.holography.algorithms.ComplexMSELoss`,
+              a complex variant of ``torch.nn.MSELoss()`` that skips
               undefined (``nan``) target pixels, such as an MRAF noise region, but
-              normalizes the farfield over the whole plane.
+              normalizes the farfield over the whole plane. Its ``efficiency`` leaves
+              part of the power to the undefined pixels, and its ``phase`` also
+              constrains the farfield phase, for instance to make a flat-top beam
+              with a flat or a defocused wavefront:
+
+              .. code-block:: python
+
+                hologram.reset_phase(quadratic_phase=True)
+                hologram.optimize("CG", loss=ComplexMSELoss(efficiency=None, phase=0))
+
               ``loss`` is called in the style of :mod:`torch`, using (as arguments)
               the computed ``farfield`` (with gradient tree intact) and
               the ``target`` values for the farfield. Internally, this looks like:
@@ -1333,6 +1474,24 @@ class Hologram(_HologramStats, _Loggable):
                 # Pass the loss to the hologram by one of two methods:
                 hologram.optimize(..., loss=loss)  # 1. Pass as **kwarg.
                 hologram.flags["loss"] = loss  # 2. Set directly.
+
+              An SLM with few or unevenly spaced phase levels, such as a
+              :class:`~slmsuite.hardware.slms.texasinstruments.PLM`, can be optimized on the
+              phases it realizes by passing ``phase_levels``. ``True`` reads them from the
+              SLM of the hologram's ``cameraslm``, along with the source phase correction
+              the SLM adds before it rounds; an array gives the displayed phases in radians
+              directly. The loss is then evaluated on a blend of the level phasors nearest
+              each pixel's displayed phase. The blend hardens to the nearest level over the
+              run, following ``temperature_range`` (start and end, in units of one minus the
+              cosine of the mean level spacing), and :attr:`phase` is returned such that
+              every pixel displays one level. Start from a continuous solution. The blend
+              holds one value per pixel and level, so an SLM with hundreds of levels is
+              costly. Like ``loss``, ``phase_levels`` persists between calls until
+              ``phase_levels=None`` is passed, and methods other than ``"CG"`` ignore it.
+
+              .. code-block:: python
+
+                hologram.optimize("CG", phase_levels=True)
 
               MRAF (next section), if desired, needs to be handled by the ``loss`` function.
               MRAF information is encoded in the ``target``, with the noise region being ``nan``.
@@ -1758,7 +1917,7 @@ class Hologram(_HologramStats, _Loggable):
         Parameters
         ----------
         iterations : iterable
-            Number of loop iterations to run. Is an iterable to pass a :mod:`tqdm` iterable.
+            Number of loop iterations to run. Is a sized iterable to pass a :mod:`tqdm` iterable.
         callback : callable OR None
             See :meth:`.optimize()`.
         """
@@ -1781,6 +1940,30 @@ class Hologram(_HologramStats, _Loggable):
 
         self.optimizer = optim_class([phase_torch], **self.flags["optimizer_kwargs"])
 
+        levels = self.flags["phase_levels"]
+        if levels is not None:
+            # The SLM displays the trial phase plus this offset (see get_phase()).
+            displayed = np.pi
+            if levels is True:
+                if getattr(self, "cameraslm", None) is None:
+                    raise ValueError("phase_levels=True needs a hologram made with a cameraslm.")
+                slm = self.cameraslm.slm
+                levels = slm._gray2phase(slm.xp.arange(slm.bitresolution))
+                if slm.phase_correct and "phase" in slm.source:
+                    correction = Hologram._get_torch_tensor_from_cupy(
+                        cp.asarray(slm._get_source_phase(), dtype=self.dtype)
+                    )
+                    displayed = correction + np.pi
+            levels = Hologram._get_torch_tensor_from_cupy(cp.asarray(levels, dtype=self.dtype))
+            levels = levels.ravel()
+            if levels.numel() == 0:
+                raise ValueError("phase_levels must hold at least one phase.")
+            phasors = torch.stack((torch.cos(levels), torch.sin(levels)))
+            spacing = 1 - np.cos(2 * np.pi / levels.numel())
+            temperatures = iter(
+                spacing * np.geomspace(*self.flags["temperature_range"], len(iterations))
+            )
+
         for _ in iterations:
             # (A) Project the phase on the SLM if it is expected by the feedback method and stat groups.
             self._update_slm(force=True, cleanup_images=True)
@@ -1792,7 +1975,17 @@ class Hologram(_HologramStats, _Loggable):
             # (B.2) Compute the loss for this phase pattern.
             # This computes the farfield (and potentially experimental results)
             # and then passes these values to the current ``loss`` function.
-            result = self._cg_loss(phase_torch)
+            trial_torch = phase_torch
+            if levels is not None:
+                shown = phase_torch + displayed
+                shown = torch.stack((torch.cos(shown), torch.sin(shown)), dim=-1)
+                # The cosine of the distance to each level, then the blend of the level phasors.
+                weights = torch.softmax(shown @ phasors / next(temperatures), dim=-1)
+                blend = torch.view_as_complex(weights @ phasors.T)
+                # A complex phase carries the blend's amplitude through exp(1j * phase).
+                trial_torch = -1j * torch.log(blend) - displayed
+
+            result = self._cg_loss(trial_torch)
 
             self.flags["loss_result"] = float(result.detach())
 
@@ -1818,7 +2011,11 @@ class Hologram(_HologramStats, _Loggable):
             # Increment iteration.
             self.iter += 1
 
-        self.phase = cp.asarray(phase_torch.detach())
+        phase_torch = phase_torch.detach()
+        if levels is not None:
+            nearest = torch.argmax(torch.cos((phase_torch + displayed)[..., None] - levels), dim=-1)
+            phase_torch = levels[nearest] - displayed
+        self.phase = cp.asarray(phase_torch)
 
         # The last optimizer step moved the phase past the projection at the top of the loop.
         self._invalidate_phase()

@@ -96,6 +96,8 @@ ALGORITHM_DEFAULTS = {
         "optimizer": "Adam",
         "optimizer_kwargs": {"lr": 0.1},
         "loss": None,
+        "phase_levels": None,
+        "temperature_range": (1, 0.01),
     },
 }
 
