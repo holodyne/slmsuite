@@ -70,7 +70,7 @@ class AlliedVision(Camera):
 
     sdk = None
 
-    def __init__(self, serial="", pitch_um=None, **kwargs):
+    def __init__(self, serial="", pitch_um=None, bitdepth=None, **kwargs):
         """
         Initialize camera and attributes.
 
@@ -84,13 +84,16 @@ class AlliedVision(Camera):
         Parameters
         ----------
         serial : str
-            Serial number of the camera to open.
+            Serial number or camera ID (e.g. ``"DEV_..."``) of the camera to open.
             Use :meth:`.info()` to see detected options.
             If empty, defaults to the first camera in the list
             returned by :meth:`vmbpy.get_all_cameras()`.
         pitch_um : (float, float) OR None
             Fill in extra information about the pixel pitch in ``(dx_um, dy_um)`` form
             to use additional calibrations.
+        bitdepth : int OR None
+            Bits per pixel of the monochrome pixel format to request.
+            If ``None``, the deepest monochrome format the camera offers is used.
         **kwargs
             See :meth:`.Camera.__init__` for permissible options.
         """
@@ -108,6 +111,9 @@ class AlliedVision(Camera):
         camera_list = AlliedVision.sdk.get_all_cameras()
 
         serial_list = [cam.get_serial() for cam in camera_list]
+        id_list = [cam.get_id() for cam in camera_list]
+        if serial in id_list:
+            serial = serial_list[id_list.index(serial)]
         if serial == "":
             if len(camera_list) == 0:
                 raise RuntimeError(f"No cameras found by {vimba_name}.")
@@ -165,13 +171,28 @@ class AlliedVision(Camera):
         else:
             self._exposure_time_has_abs = None
 
+        try:
+            bitdepth = self._configure_pixel_format(bitdepth)
+        except Exception:
+            if bitdepth is not None:
+                raise
+            logger.warning("Failed to set the pixel format.")
+
+        if kwargs.get("exposure_bounds_s") is None and self._exposure_time_has_abs is not None:
+            feature = "ExposureTimeAbs" if self._exposure_time_has_abs else "ExposureTime"
+            kwargs["exposure_bounds_s"] = tuple(
+                bound / 1e6 for bound in getattr(self.cam, feature).get_range()
+            )
+
         # Populate the rest of the class.
         # PixelSize often reports an enum string like "Bpp8"/"Bpp10"/"Bpp12", so extract
         # the digits rather than int(...) directly (which would raise for those models).
-        pixel_size = str(self.cam.PixelSize.get())
+        if bitdepth is None:
+            pixel_size = str(self.cam.PixelSize.get())
+            bitdepth = int("".join(char for char in pixel_size if char.isdigit()))
         super().__init__(
             (self.cam.SensorWidth.get(), self.cam.SensorHeight.get()),
-            bitdepth=int("".join(char for char in pixel_size if char.isdigit())),
+            bitdepth=bitdepth,
             pitch_um=pitch_um,
             name=serial,
             **kwargs,
@@ -279,6 +300,34 @@ class AlliedVision(Camera):
                 print(prop.get_description(), end="\n")
             except Exception:
                 print()
+
+    def _configure_pixel_format(self, bitdepth=None):
+        """
+        Select a monochrome pixel format.
+
+        Parameters
+        ----------
+        bitdepth : int OR None
+            Bits per pixel to request. If ``None``, the deepest available format is used.
+
+        Returns
+        -------
+        int
+            Bits per pixel of the selected format.
+        """
+        formats = {}
+        for pixel_format in self.cam.get_pixel_formats():
+            name = str(pixel_format)
+            if name.startswith("Mono") and name[4:].isdigit():
+                formats[int(name[4:])] = pixel_format
+
+        if bitdepth is None:
+            bitdepth = max(formats)
+        if int(bitdepth) not in formats:
+            raise ValueError(f"Unsupported bitdepth {bitdepth}. Choose from {sorted(formats)}.")
+
+        self.cam.set_pixel_format(formats[int(bitdepth)])
+        return int(bitdepth)
 
     def set_adc_bitdepth(self, bitdepth):
         """
