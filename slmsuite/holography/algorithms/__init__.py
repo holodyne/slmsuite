@@ -41,6 +41,11 @@ to enhance clarity and reduce file length.
 from slmsuite.holography.algorithms._feedback import FeedbackHologram as _FeedbackHologram
 from slmsuite.holography.algorithms._header import *
 from slmsuite.holography.algorithms._hologram import Hologram as _Hologram
+
+try:
+    from slmsuite.holography.algorithms._hologram import ComplexMSELoss
+except ImportError:  # Losses need torch.
+    pass
 from slmsuite.holography.algorithms._multiplane import MultiplaneHologram as _MultiplaneHologram
 from slmsuite.holography.algorithms._spots import (
     CompressedSpotHologram as _CompressedSpotHologram,
