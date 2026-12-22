@@ -447,6 +447,7 @@ class FourierSLM(
         # Quantize through the same lookup table that the hardware does.
         if gamma is not None:
             slm_sim.set_gamma(gamma)
+        slm_sim.gamma_amplitude = copy.copy(self.slm.gamma_amplitude)
 
         # The aperture defines the working grid, the Zernike scaling, and the region of
         # the source in use. Both SLMs share a grid (same shape, pitch, and wavelength),

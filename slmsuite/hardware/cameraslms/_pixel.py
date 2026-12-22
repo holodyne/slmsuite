@@ -38,6 +38,8 @@ class _PixelCalibration:
     ):
         r"""
         Measure the phase response (gamma) and pixel crosstalk (blurring) of the SLM.
+        The fill factor in :attr:`~slmsuite.hardware.slms.slm.SLM.pixel` is measured by
+        :meth:`~slmsuite.hardware.cameraslms.FourierSLM.farfield_calibrate` instead.
 
         Physical SLMs do not produce perfectly sharp and discrete blocks of a desired
         phase at each pixel. Rather, the realized phase might deviate from the desired

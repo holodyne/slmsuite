@@ -677,6 +677,26 @@ class TestFourierSLM:
                 )
                 assert fs.slm.pixel.reflectance == 0.7
 
+        with subtests.test("the fit follows the tilt and order of the pixel, and keeps its class"):
+
+            class Custom(toolbox.Pixel):
+                pass
+
+            tilted = simulated_system_factory("fov_larger")
+            install_ground_truth_calibration(tilted)
+            shift = 0.25 / tilted.slm.pitch[0]  # A quarter cycle per pixel.
+            custom = Custom(1, fill=(0.9, 0.8), tilt=(shift / 2, 0), order=(0, 0.2))
+            tilted.slm.pixel = custom
+            tilted.farfield_calibrate()
+            np.testing.assert_allclose(
+                tilted.calibrations["farfield"]["fill"], (0.9, 0.8), atol=0.03
+            )
+            assert type(tilted.slm.pixel) is Custom
+            np.testing.assert_array_equal(
+                tilted.slm.pixel.fill, tilted.calibrations["farfield"]["fill"]
+            )
+            np.testing.assert_array_equal(tilted.slm.pixel.tilt, custom.tilt)
+
         with subtests.test("camera noise does not leave a pedestal for the fit to absorb"):
             noisy = simulated_system_factory("fov_larger", noise="default")
             install_ground_truth_calibration(noisy)

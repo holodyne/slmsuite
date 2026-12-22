@@ -143,7 +143,10 @@ class SLM(_Common, ABC):
         reflectance impose. Assign anything that
         :meth:`~slmsuite.holography.toolbox.Pixel.resolve` accepts, such as a fill
         factor. If ``None`` (the default), the pixel is not modeled and the farfield is
-        the discrete Fourier transform of the pixel phases.
+        the discrete Fourier transform of the pixel phases. The fill is measured by
+        :meth:`~slmsuite.hardware.cameraslms.FourierSLM.farfield_calibrate`; the phase
+        response and crosstalk of
+        :meth:`~slmsuite.hardware.cameraslms.FourierSLM.pixel_calibrate` are separate.
     settle : bool
         Default behavior for the ``settle`` argument of :meth:`set_phase()`. Defaults to ``False``.
     phase_correct : bool
@@ -164,6 +167,7 @@ class SLM(_Common, ABC):
         "phase_scaling",
         "aperture",
         "pixel",
+        "gamma_amplitude",
         "_source_radius",
         "phase_correct",
         "settle",
@@ -330,6 +334,9 @@ class SLM(_Common, ABC):
 
     @property
     def pixel(self):
+        # The pitch in wavelengths follows wav_um.
+        if self._pixel is not None and not np.array_equal(self._pixel.pitch, self.pitch):
+            self._pixel = toolbox.Pixel.resolve(self, self._pixel)
         return self._pixel
 
     @pixel.setter
@@ -426,6 +433,11 @@ class SLM(_Common, ABC):
         pixel = data.get("pixel", None)
         if isinstance(pixel, dict):
             self.pixel = pixel
+
+        # None is written to .h5 as a bool.
+        gamma_amplitude = data.get("gamma_amplitude", None)
+        if gamma_amplitude is not None and not isinstance(gamma_amplitude, (bool, np.bool_)):
+            self.gamma_amplitude = np.array(gamma_amplitude, dtype=float)
 
         # A None radius (derived from the aperture) is written to .h5 as a bool.
         source_radius = data.get("_source_radius", None)

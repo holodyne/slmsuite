@@ -491,6 +491,22 @@ class TestHologram:
             slm.pixel = None
             assert h.pixel is not None
 
+        with subtests.test("until it is reset, which reads the pixel of the SLM again"):
+            h.reset()
+            assert h.pixel is None
+            slm.pixel = (0.5, 0.5)
+            h.reset()
+            assert _np(h._get_pixel_amp())[32, 32] == pytest.approx(0.25)
+
+        with subtests.test("a pixel assigned to the hologram survives a reset"):
+            assigned = h.pixel = Pixel(slm.pitch, fill=(0.9, 0.8))
+            h.reset()
+            assert h.pixel is assigned
+
+        with subtests.test("only a Pixel can be assigned"):
+            with pytest.raises(TypeError, match="Pixel"):
+                h.pixel = 0.9
+
         with subtests.test("a blaze in the correction moves the element pattern with it"):
             slm = self._pixel_slm()
             offset = np.array([8 / (64 * slm.pitch[0]), -4 / (64 * slm.pitch[1])])

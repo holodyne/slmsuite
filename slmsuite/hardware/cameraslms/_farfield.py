@@ -3,13 +3,16 @@ Farfield intensity calibration: diffraction efficiency, zeroth-order scatter, ba
 and the fill factor of the SLM's pixels.
 """
 
+import copy
+
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.optimize import least_squares
 
 from slmsuite._plotting import _slmsuite_plt_show
-from slmsuite.holography.toolbox import convert_vector, format_2vectors, phase
+from slmsuite.holography.toolbox import Pixel, convert_vector, format_2vectors, phase
+from slmsuite.misc.xp import as_numpy
 
 # Camera pixels sampled when fitting the pixel's fill factor to the efficiency map.
 _FILL_FIT_POINTS = 20000
@@ -139,8 +142,9 @@ class _FarfieldCalibration:
 
         Random phase scatters evenly over every spatial frequency, so the efficiency map
         is the element pattern of the SLM's pixels. With a Fourier calibration, the linear
-        fill of the pixels along each axis is fit to it as
-        :math:`\text{sinc}^2(f_x p_x k_x)\,\text{sinc}^2(f_y p_y k_y)` and stored under
+        fill of the pixels along each axis is fit to it with
+        :meth:`~slmsuite.holography.toolbox.Pixel.power` of the SLM's
+        :attr:`~slmsuite.hardware.slms.slm.SLM.pixel` (a flat one if ``None``) and stored under
         ``"fill"``, along with the rms residual of the fit relative to the map's peak
         under ``"fill_residual"``. A fit which ends on its lower bound, leaves a large
         residual, or comes from a camera that views only the center of the first Nyquist
@@ -158,7 +162,7 @@ class _FarfieldCalibration:
             Whether to subtract the background from the averaged speckle.
         apply : bool
             Whether to set the :attr:`~slmsuite.hardware.slms.slm.SLM.pixel` of the SLM
-            to the fit fill, keeping the reflectance of any pixel it already has.
+            to the fit fill, keeping every other parameter of any pixel it already has.
 
         Returns
         -------
@@ -243,19 +247,22 @@ class _FarfieldCalibration:
             (rows, columns) = (np.arange(0, n, step) for n in efficiency.shape)
             usable = ~unusable[np.ix_(rows, columns)].ravel()
             ij = np.array(np.meshgrid(columns, rows)).reshape(2, -1)[:, usable]
-            freq = (self.ijcam_to_kxyslm(ij) + self.slm._get_source_blaze()[:, None]) * (
-                np.reshape(self.slm.pitch, (2, 1))
-            )
+            kxy = as_numpy(self.ijcam_to_kxyslm(ij)) + self.slm._get_source_blaze()[:, None]
+            freq = kxy * np.reshape(self.slm.pitch, (2, 1))
             measured = efficiency[np.ix_(rows, columns)].ravel()[usable]
 
-            def residual(parameters):
-                (scale, fill_x, fill_y) = parameters
-                model = scale * np.sinc(fill_x * freq[0]) ** 2 * np.sinc(fill_y * freq[1]) ** 2
-                return model - measured
+            pixel = copy.copy(Pixel(self.slm.pitch) if self.slm.pixel is None else self.slm.pixel)
+
+            def model(fill):
+                pixel._fill = np.array(fill, dtype=float)
+                return pixel.power(kxy)
 
             (low, high) = _FILL_FIT_BOUNDS
+            start = 1 / max(np.max(model((0.9, 0.9))), np.finfo(float).tiny)
             fit = least_squares(
-                residual, (1, 0.9, 0.9), bounds=((0, low, low), (np.inf, high, high))
+                lambda parameters: start * parameters[0] * model(parameters[1:]) - measured,
+                (1, 0.9, 0.9),
+                bounds=((0, low, low), (np.inf, high, high)),
             )
             fill = fit.x[1:]
             fill_residual = float(np.sqrt(np.mean(fit.fun**2)))
@@ -276,8 +283,8 @@ class _FarfieldCalibration:
                 )
 
             if apply and trusted:
-                pixel = self.slm.pixel
-                self.slm.pixel = {**({} if pixel is None else pixel.pickle()), "fill": tuple(fill)}
+                pixel._fill = fill.copy()
+                self.slm.pixel = pixel
 
         # The exposure that would perfectly saturate the brightest spot in the farfield.
         self.calibrations["farfield"]["exposure_saturating"] = self.calibrations["farfield"][

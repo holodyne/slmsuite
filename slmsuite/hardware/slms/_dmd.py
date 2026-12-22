@@ -55,7 +55,7 @@ class _DMDModel(_DLPModel):
 
     @property
     def pixel(self):
-        return self._pixel
+        return SLM.pixel.fget(self)
 
     @pixel.setter
     def pixel(self, pixel):

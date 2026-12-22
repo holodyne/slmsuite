@@ -18,6 +18,8 @@ import slmsuite.hardware.slms._dmd as _dmd
 import slmsuite.hardware.slms._plm as _plm
 import slmsuite.hardware.slms.slm as slm_module
 import slmsuite.hardware.slms.vialux as vialux
+from slmsuite.hardware.cameras.simulated import SimulatedCamera
+from slmsuite.hardware.cameraslms import FourierSLM
 from slmsuite.hardware.slms.screenmirrored import ScreenMirrored
 from slmsuite.hardware.slms.segmented import SegmentedSLM
 from slmsuite.hardware.slms.simulated import SimulatedDMD, SimulatedSLM
@@ -1385,6 +1387,11 @@ class TestSegmentedSLM:
             child.pixel = 0.5
             assert np.prod(parent.pixel.fill) == pytest.approx(0.5)
 
+        with subtests.test("the pitch of the pixel follows the wavelength"):
+            parent.wav_um *= 2
+            np.testing.assert_allclose(parent.pixel.pitch, parent.pitch)
+            assert np.prod(parent.pixel.fill) == pytest.approx(0.5)
+
         with subtests.test("None on the segment removes the model from both"):
             child.pixel = None
             assert parent.pixel is None and child.pixel is None
@@ -2603,6 +2610,32 @@ class TestDMDModel:
             np.testing.assert_array_equal(as_numpy(dmd.display), mask)
             np.testing.assert_array_equal(as_numpy(dmd._phase2gray(dmd.phase)), mask)
             np.testing.assert_array_equal(dmd._viewer_frame, mask)
+
+    def test_clone(self, temp_dir, subtests):
+        """The level amplitudes follow the DMD into a segment, a clone and a file."""
+        dmd = SimulatedDMD("dlp6500", wav_um=0.515)
+        phase = np.random.default_rng(0).uniform(-10, 10, dmd.shape)
+        dmd.set_phase(phase, phase_correct=False)
+
+        with subtests.test("a segment falls back to its parent and can be set apart"):
+            child = SegmentedSLM(dmd, window=(16, 32, 8, 24), name="rect")
+            assert tuple(child.gamma_amplitude) == (0, 1)
+            child.gamma_amplitude = (0, 0.5)
+            assert tuple(dmd.gamma_amplitude) == (0, 1)
+
+        cam = SimulatedCamera(dmd, resolution=(64, 64))
+        fs = FourierSLM(cam, dmd)
+        fs.fourier_calibrate_analytic(M=np.eye(2) * 1000, b=(32, 32))
+
+        with subtests.test("simulate() clones the amplitudes and the mask"):
+            clone = fs.simulate()
+            assert tuple(clone.slm.gamma_amplitude) == (0, 1)
+            np.testing.assert_array_equal(as_numpy(clone.slm.display), as_numpy(dmd.display))
+
+        with subtests.test("save and load restores them"):
+            loaded = FourierSLM.load(fs.save(path=temp_dir, name="dmd", attributes=True))
+            np.testing.assert_array_equal(loaded.slm.gamma_amplitude, (0, 1))
+            np.testing.assert_array_equal(as_numpy(loaded.slm.display), as_numpy(dmd.display))
 
     def test_get_efficiency(self, subtests):
         dmd = self._dmd()

@@ -139,11 +139,13 @@ class Hologram(_HologramStats, _Loggable):
         This is of the same shape as :attr:`target`.
     pixel : :class:`~slmsuite.holography.toolbox.Pixel` OR None
         The :attr:`~slmsuite.hardware.slms.slm.SLM.pixel` of the SLM this hologram was
-        built from. Computational feedback and statistics weight :attr:`amp_ff` by its
-        element pattern, so that optimization compensates for the envelope; :attr:`amp_ff`
-        itself stays the discrete Fourier transform. ``None`` if the pixel is not modeled.
-        Assigning a :class:`~slmsuite.holography.toolbox.Pixel` uses it from the next
-        iteration, taking the SLM's wavefront correction to carry no blaze.
+        built from, read again by :meth:`reset`. ``None`` if the pixel is not modeled.
+        Computational feedback and statistics weight :attr:`amp_ff` by its element
+        pattern, so that optimization compensates for the envelope and the efficiency is a
+        fraction of the incident power; :attr:`amp_ff` itself stays the discrete Fourier
+        transform. Assigning a :class:`~slmsuite.holography.toolbox.Pixel` uses it from
+        the next iteration, taking the SLM's wavefront correction to carry no blaze, and
+        :meth:`reset` keeps it.
     amp_ff : numpy.ndarray OR cupy.ndarray OR None
         **Farfield** amplitude in the ``"knm"`` basis.
         Used for comparing this, the computational result, with the :attr:`target`.
@@ -514,6 +516,10 @@ class Hologram(_HologramStats, _Loggable):
         self.stats = {"method": [], "flags": {}, "stats": {}}
         if reset_flags:
             self.flags = {"method": ""}
+
+        # Follow the pixel of the SLM, unless one was assigned.
+        if self._pixel_slm is not None:
+            self._set_pixel(self._pixel_slm)
 
         # Reset farfield storage.
         self.amp_ff = None
@@ -2001,6 +2007,7 @@ class Hologram(_HologramStats, _Loggable):
         self.pixel = getattr(slm, "pixel", None)
         if self.pixel is not None:
             self._pixel_blaze = slm._get_source_blaze()
+        self._pixel_slm = slm if hasattr(slm, "pixel") else None
 
     @property
     def pixel(self):
@@ -2008,7 +2015,11 @@ class Hologram(_HologramStats, _Loggable):
 
     @pixel.setter
     def pixel(self, pixel):
+        if pixel is not None and not isinstance(pixel, toolbox.Pixel):
+            raise TypeError(f"Expected a Pixel or None; got {type(pixel).__name__}.")
+
         self._pixel = pixel
+        self._pixel_slm = None
         self._pixel_blaze = np.zeros(2)
         self._pixel_amp = self._amp_ff_pixel = None
 
