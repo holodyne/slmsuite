@@ -410,6 +410,37 @@ class TestSLM:
                     s.set_phase(frame=frame)
             assert len(s.stored) == 1
 
+        with subtests.test("a batch store holds one phase buffer for all of its frames"):
+            buffers = []
+            convert = s._phase2display
+            s._phase2display = lambda *args: (buffers.append(s._phase), convert(*args))[1]
+            s.set_frame([0, 1, 2], [wrapped, None, levels.reshape(s.shape)], phase_correct=False)
+            del s._phase2display
+            assert len({id(buffer) for buffer in buffers}) == 1 and buffers[0] is not s._phase
+            np.testing.assert_array_equal(s.stored[-1][1], levels.reshape(s.shape))
+            assert np.all(s.stored[-2][1] == s.stored[-2][1][0, 0])
+
+        with subtests.test("an instance without its driver's memory holds frames on the host"):
+            hosted = Storing(resolution=(32, 32))
+            assert hosted.frame_memory
+            hosted.frame_memory = False
+            s.stored.clear()
+            hosted.set_frame([0, 1], [None, np.full(hosted.shape, 5, dtype=hosted.dtype)])
+            assert not s.stored
+            assert np.all(as_numpy(hosted.set_phase(frame=1)) == 5) and hosted.phase is not None
+            hosted.close()
+
+        with subtests.test("an error from the driver is not taken for missing memory"):
+
+            class Failing(Storing):
+                def _set_frame_hw(self, display, frame):
+                    raise NotImplementedError("firmware")
+
+            failing = Failing(resolution=(32, 32))
+            with pytest.raises(NotImplementedError, match="firmware"):
+                failing.set_frame(0, None)
+            failing.close()
+
         with subtests.test("an SLM implementing one frame hook is refused"):
 
             class Half(SimulatedSLM):
@@ -470,6 +501,24 @@ class TestSLM:
                     np.testing.assert_array_equal(as_numpy(slm.display), expected[frame][1])
             finally:
                 slm._set_phase_hw = hook
+
+        with subtests.test("pixels that the formatter skips are stored as zero"):
+            buffers = []
+            hook = slm._format_phase_hw
+
+            def record(phase):
+                buffers.append(as_numpy(slm._display).copy())
+                return hook(phase)
+
+            slm._format_phase_hw = record
+            try:
+                for frame in (0, 1):
+                    dirty = slm.xp.full_like(slm._display, 1)
+                    del dirty  # The allocator hands this memory to the next buffer.
+                    slm.set_frame(frame, phases[frame])
+            finally:
+                slm._format_phase_hw = hook
+            assert not np.any(buffers)
 
         with subtests.test("a direct write leaves the stored frames"):
             slm.set_phase(frame=0)
