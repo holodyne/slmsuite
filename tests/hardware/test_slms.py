@@ -17,6 +17,8 @@ from PIL import Image
 import slmsuite.hardware.slms._plm as _plm
 import slmsuite.hardware.slms.slm as slm_module
 import slmsuite.hardware.slms.vialux as vialux
+from slmsuite.hardware.cameras.camera import Camera
+from slmsuite.hardware.cameraslms import CameraSLM
 from slmsuite.hardware.slms.screenmirrored import ScreenMirrored
 from slmsuite.hardware.slms.segmented import SegmentedSLM
 from slmsuite.hardware.slms.simulated import SimulatedSLM
@@ -534,6 +536,164 @@ class TestSLM:
             with pytest.raises(IndexError, match="not been stored"):
                 slm.set_phase(frame=5)
             np.testing.assert_array_equal(as_numpy(slm.display), expected[0][1])
+
+    def test_set_phase_integer(self, subtests, tmp_path):
+        """Integer data reaches the hardware as given; phase and display are read from it."""
+
+        class Recording(SimulatedSLM):
+            """An SLM with frame memory, recording the arrays which its hooks are given."""
+
+            sent: ClassVar[list] = []
+
+            def _set_phase_hw(self, display):
+                self.sent.append(display)
+
+            def _set_frame_hw(self, display, frame):
+                self.sent.append(display)
+
+            def _set_phase_frame_hw(self, frame, repeat=1):
+                pass
+
+        rng = np.random.default_rng(5)
+        s = Recording(resolution=(32, 32), bitdepth=6, gpu=False)
+        (first, second) = (rng.integers(0, 64, s.shape, dtype=s.dtype) for _ in range(2))
+
+        with subtests.test("the hardware is given the caller's array"):
+            assert s.set_phase(first) is first
+            assert s.sent[-1] is first
+
+        with subtests.test("display and phase follow the array until they are read"):
+            first[0, 0] = (first[0, 0] + 1) % 64
+            (display, phase) = (s.display, s.phase)
+            np.testing.assert_array_equal(display, first)
+            np.testing.assert_array_equal(phase, s._gray2phase(first))
+            assert display is not first and display is s.display and phase is s.phase
+
+        with subtests.test("once read, they hold what they read"):
+            held = first.copy()
+            first[:] = 0
+            np.testing.assert_array_equal(s.display, held)
+            np.testing.assert_array_equal(s.phase, s._gray2phase(held))
+
+        with subtests.test("the next write replaces them, and a phase write keeps to its own"):
+            s.set_phase(second)
+            np.testing.assert_array_equal(s.display, second)
+            np.testing.assert_array_equal(s.phase, s._gray2phase(second))
+            s.set_phase(first)
+            s.set_phase(None, phase_correct=False)
+            assert np.all(s.phase == 0) and np.all(s.display == 63)
+            assert not np.any(first)
+
+        with subtests.test("only data within the bitdepth is displayed"):
+            sent = len(s.sent)
+            s.set_phase(np.full(s.shape, 63, dtype=s.dtype))
+            for level in (64, 255):
+                bad = np.zeros(s.shape, dtype=s.dtype)
+                bad[-1, -1] = level
+                with pytest.raises(TypeError, match="bitdepth"):
+                    s.set_phase(bad)
+            assert len(s.sent) == sent + 1 and np.all(s.display == 63)
+
+        with subtests.test("hardware frame memory is given the caller's arrays"):
+            first[:] = rng.integers(0, 64, s.shape, dtype=s.dtype)
+            s.set_phase(first)
+            s.set_frame([0, 1], [first, second])
+            assert s.sent[-2] is first and s.sent[-1] is second
+            np.testing.assert_array_equal(s.display, first)
+            np.testing.assert_array_equal(s.phase, s._gray2phase(first))
+
+        with subtests.test("the viewer renders the phase of integer data"):
+            rendered = []
+            s.viewer = types.SimpleNamespace(render=rendered.append)
+            s.set_phase(second)
+            s.viewer = None
+            frame = s._gray2phase(second) * (64 / (2 * np.pi)) % 64
+            np.testing.assert_array_equal(rendered[-1], frame.astype(s.dtype))
+
+        with subtests.test("the self-test restores integer data"):
+            s.set_phase(first)
+            s.test()
+            np.testing.assert_array_equal(s.display, first)
+
+        with subtests.test("a loaded phase replaces integer data"):
+            s.set_phase(None)
+            saved = s.display.copy()
+            path = s.save_phase(str(tmp_path))
+            s.set_phase(first)
+            s.load_phase(path, settle=False)
+            np.testing.assert_array_equal(s.display, saved)
+            assert np.all(s.phase == 0)
+
+        with subtests.test("an SLM which formats integer data is given the formatted data"):
+
+            class Formatting(Recording):
+                """An SLM whose display is a lookup of the levels, as a PLM's electrodes are."""
+
+                def _gray2display(self, gray):
+                    self._display[...] = (63 - self.xp.arange(64)).astype(self.dtype)[gray]
+                    return self._display
+
+            f = Formatting(resolution=(32, 32), bitdepth=6)
+            assert f.set_phase(first) is f.sent[-1] is f.display
+            np.testing.assert_array_equal(as_numpy(f.display), 63 - first)
+            realized = f._gray2phase(f.xp.asarray(first))
+            np.testing.assert_array_equal(as_numpy(f.phase), as_numpy(realized))
+            f.close()
+
+        s.close()
+
+        with subtests.test("frames held on the host keep their own copy and its phase"):
+            h = self._slm(bitdepth=6)
+            h.set_phase(first)
+            h.set_frame(0, second)
+            stored = second.copy()
+            second[:] = 1
+            np.testing.assert_array_equal(h.display, first)
+            h.set_phase(first)
+            assert h.set_phase(frame=0) is h.display
+            np.testing.assert_array_equal(h.display, stored)
+            np.testing.assert_array_equal(h.phase, h._gray2phase(stored))
+            h.close()
+
+        with subtests.test("integer data records the phase which displays as it"):
+            for phase_scaling in (1, 0.75, 1.3):
+                h = self._slm(phase_scaling=phase_scaling)
+                wrapped = self._wrapped_phase(h)
+                levels = h.set_phase(wrapped, phase_correct=False).copy()
+                written = h.phase.copy()
+                realized = h.get_realized_phase(wrapped)
+                h.set_phase(levels)
+                np.testing.assert_array_equal(h.phase, realized, err_msg=f"{phase_scaling=}")
+                if phase_scaling == 1:
+                    assert np.allclose(np.exp(1j * h.phase), np.exp(1j * written), atol=1e-5)
+                h.set_phase(np.full(h.shape, h.bitresolution - 1, dtype=h.dtype))
+                assert np.allclose(np.exp(1j * h.phase), 1, atol=1e-5), "zero is the top level"
+                h.close()
+
+        with subtests.test("an increasing response without a lookup table keeps its slope"):
+            h = self._slm(bitdepth=6, phase_scaling=0.75)
+            h._gamma_sign = +1
+            ramp = (np.arange(h.shape[0] * h.shape[1]) % 64).astype(h.dtype).reshape(h.shape)
+            h.set_phase(ramp)
+            simulated = np.mod(h._display2phase(ramp, dtype=float), 2 * np.pi)
+            assert np.allclose(np.exp(1j * h.phase), np.exp(1j * simulated), atol=1e-5)
+            h.close()
+
+    @pytest.mark.gpu
+    def test_set_phase_integer_gpu(self):
+        """Integer data on the host reaches the hardware of a device-backed SLM on the host."""
+        sent = []
+        levels = np.random.default_rng(6).integers(0, 64, (32, 32), dtype=np.uint8)
+        for gpu in (True, False):
+            s = self._slm(bitdepth=6, gpu=gpu)
+            s._set_phase_hw = sent.append
+            given = levels if gpu else s.xp.asarray(levels) if s.xp is not np else levels
+            assert s.set_phase(given) is sent[-1]
+            assert isinstance(sent[-1], np.ndarray)
+            assert isinstance(s.display, s.xp.ndarray) and isinstance(s.phase, s.xp.ndarray)
+            np.testing.assert_array_equal(as_numpy(s.display), levels)
+            np.testing.assert_array_equal(as_numpy(s.phase), as_numpy(s._gray2phase(levels)))
+            s.close()
 
     def test_set_gamma(self, subtests):
         """The table inverts a measured response; clearing it restores the linear path."""
@@ -1352,6 +1512,116 @@ class TestSegmentedSLM:
         assert child.phase is None and sibling.phase is None
         parent.close()
 
+    def test_parent_keywords(self, subtests):
+        """A segment takes the keywords of its parent's hooks and passes them on."""
+
+        class Recording(SimulatedSLM):
+            """An SLM with execute, block, a keyword of its own and frame memory."""
+
+            calls: ClassVar[list] = []
+
+            def _set_phase_hw(self, display, execute=True, block=True, rows=None):
+                self.calls.append((execute, block, rows))
+
+            def _set_frame_hw(self, display, frame):
+                pass
+
+            def _set_phase_frame_hw(self, frame, repeat=1, block=True):
+                self.calls.append((block, np.array(frame).tolist(), repeat))
+
+        parent = Recording(resolution=(64, 64))
+        parent.frame_count = 4
+        (first, last) = parent.segment(2)
+        parent.calls.clear()
+
+        with subtests.test("a write which updates the parent passes them to its hook"):
+            last.set_phase(None, block=False, rows=(8, 24))
+            last.set_phase(None, execute=False)
+            first.set_phase(None, refresh=True, rows=(0, 4))
+            assert parent.calls == [
+                (True, False, (8, 24)),
+                (False, True, None),
+                (True, True, (0, 4)),
+            ]
+
+        with subtests.test("a write which leaves the parent alone calls nothing"):
+            parent.calls.clear()
+            first.set_phase(None, block=False, rows=(8, 24))
+            assert parent.calls == []
+
+        with subtests.test("stored frames play with them"):
+            first.set_phase(frame=[2, 0], repeat=3, block=False)
+            last.set_phase(frame=1, refresh=True)
+            assert parent.calls == [(False, [2, 0], 3), (True, 1, 1)]
+
+        with subtests.test("a keyword which the parent lacks raises as on the parent"):
+            plain = SimulatedSLM(resolution=(64, 64))
+            child = plain.segment(2)[1]
+            for slm in (plain, child):
+                with pytest.raises(ValueError, match="block"):
+                    slm.set_phase(None, block=False)
+                with pytest.raises(ValueError, match="execute"):
+                    slm.set_phase(None, execute=False)
+                with pytest.raises(TypeError, match="rows"):
+                    slm.set_phase(None, rows=(0, 4))
+            plain.close()
+
+        parent.close()
+
+    def test_set_phase_integer(self, subtests):
+        """Integer writes to a parent and to its segments compose in the parent."""
+
+        class Storing(SimulatedSLM):
+            stored: ClassVar[list] = []
+
+            def _set_frame_hw(self, display, frame):
+                self.stored.append(as_numpy(display).copy())
+
+            def _set_phase_frame_hw(self, frame, repeat=1):
+                pass
+
+        rng = np.random.default_rng(7)
+        parent = Storing(resolution=(64, 64), bitdepth=6)
+        (left, right) = parent.segment(2)
+        whole = rng.integers(0, 64, parent.shape, dtype=parent.dtype)
+        parts = [rng.integers(0, 64, right.shape, dtype=parent.dtype) for _ in range(3)]
+        expected = whole.copy()
+
+        def check():
+            np.testing.assert_array_equal(as_numpy(parent.display), expected)
+            np.testing.assert_array_equal(
+                as_numpy(parent.phase), as_numpy(parent._gray2phase(parent.xp.asarray(expected)))
+            )
+
+        with subtests.test("a segment's integer data lands in the parent's, with its phase"):
+            parent.set_phase(whole)
+            right.set_phase(parts[0])
+            expected[tuple(right.extent_slice)] = parts[0]
+            check()
+            np.testing.assert_array_equal(as_numpy(right.display), parts[0])
+            np.testing.assert_array_equal(
+                as_numpy(right.phase), as_numpy(right._gray2phase(right.xp.asarray(parts[0])))
+            )
+
+        with subtests.test("a segment which leaves the parent alone still composes"):
+            parent.set_phase(whole)
+            expected[:] = whole
+            left.set_phase(parts[1])
+            expected[tuple(left.extent_slice)] = parts[1]
+            check()
+
+        with subtests.test("a stored frame is the parent's integer data around the segment's"):
+            whole = 63 - whole
+            parent.set_phase(whole)
+            left.set_frame(0, parts[2])
+            expected[:] = whole
+            expected[tuple(left.extent_slice)] = parts[2]
+            np.testing.assert_array_equal(parent.stored[-1], expected)
+            expected[:] = whole
+            check()
+
+        parent.close()
+
     def test_lut(self, subtests):
         """A segment tracks the parent's lut until given one of its own."""
         parent = SimulatedSLM(resolution=(64, 64))
@@ -1658,6 +1928,7 @@ class _FakeALP:
         self.proj_halts = 0
         self.starts = []
         self.puts = []
+        self.line_puts = []
         self.put_refusals = 0
 
     @staticmethod
@@ -1775,6 +2046,32 @@ class _FakeALP:
         self.puts.append((self._id(sequence), offset))
         return vialux._ALPReturn.OK
 
+    def AlpSeqPutEx(self, device, sequence, ref, pointer):
+        """``AlpSeqPut`` of a band of lines, where a line is half a row."""
+        seq = self.seqs[self._id(sequence)]
+        lines = ref._obj
+        if self._busy() or self.put_refusals:
+            self.put_refusals = max(self.put_refusals - 1, 0)
+            return vialux._ALPReturn.SEQ_IN_USE
+        (offset, load) = (lines.PicOffset, lines.PicLoad)
+        (first, stop) = (lines.LineOffset // 2, (lines.LineOffset + lines.LineLoad) // 2)
+        if (
+            lines.TransferMode != 1
+            or offset < 0
+            or offset + load > len(seq["frames"])
+            or not 0 <= first < stop <= self.SHAPE[0]
+        ):
+            return vialux._ALPReturn.PARM_INVALID
+        shape = (load, stop - first, self.SHAPE[1])
+        bands = np.frombuffer(ctypes.string_at(pointer, int(np.prod(shape))), dtype=np.uint8)
+        for k, band in enumerate(bands.reshape(shape)):
+            frame = seq["frames"][offset + k].copy()
+            frame[first:stop] = band
+            seq["frames"][offset + k] = frame
+        self.puts.append((self._id(sequence), offset))
+        self.line_puts.append((offset, load, lines.LineOffset, lines.LineLoad))
+        return vialux._ALPReturn.OK
+
     def _enqueue(self, sequence, continuous):
         self.starts.append((self._id(sequence), continuous))
         if self.running is None:
@@ -1828,6 +2125,41 @@ class _FakeALP:
         return self._put(ref, vialux.ALP_PROJ_IDLE if self.running is None else self.ACTIVE)
 
 
+class _SynchedCamera(Camera):
+    """A camera whose input trigger is the fake ALP's frame synch: each image is a frame shown."""
+
+    def __init__(self, alp):
+        (self.alp, self.read, self.exposure_period_s) = (alp, 0, 2e-3)
+        (self.flushes, self.grabs, self.fail, self.playing) = (0, 0, False, [])
+        super().__init__((8, 4), bitdepth=8, name="synched")
+        self._input_trigger = True
+        self.flush()
+
+    def close(self):
+        pass
+
+    def _get_exposure_hw(self):
+        return 0.0
+
+    def _set_exposure_hw(self, exposure_s):
+        pass
+
+    def _get_image_hw(self, timeout_s):
+        self.grabs += 1
+        self.playing.append(self.alp.running is not None)
+        if self.fail or self.read >= len(self.alp.shown):
+            raise RuntimeError("no frame")
+        self.read += 1
+        return np.full(self._shape, self.alp.shown[self.read - 1], dtype=np.uint8)
+
+    def flush(self, timeout_s=1):
+        self.read = len(self.alp.shown)
+        self.flushes += 1
+
+    def get_exposure_period(self):
+        return self.exposure_period_s
+
+
 class TestVialuxPLM:
     """Tests for the ViALUX PLM driver against a fake ALP library."""
 
@@ -1844,6 +2176,10 @@ class TestVialuxPLM:
     @staticmethod
     def _seq(alp):
         return next(iter(alp.seqs.values()))
+
+    @staticmethod
+    def _levels(seed):
+        return np.random.default_rng(seed).integers(0, 16, (1088, 2048), dtype=np.uint8)
 
     def _fill(self, plm, n):
         for i in range(n):
@@ -2016,6 +2352,87 @@ class TestVialuxPLM:
                     plm.set_phase(frame=frame)
             with pytest.raises(ValueError, match="repeat"):
                 plm.set_phase(frame=0, repeat=vialux._SEQ_REPEAT_MAX + 1)
+
+        plm.close()
+
+    def test_rows(self, alp, subtests):
+        """rows= uploads a band of the pattern into the scratch frame, in lines of half a row."""
+        plm = vialux.PLM(wav_um=0.488)
+        levels = [self._levels(seed) for seed in range(5)]
+        expected = levels[0].copy()
+        plm.set_phase(levels[0])
+        puts = len(alp.puts)
+
+        with subtests.test("the PLM shows the band over the rows of the previous write"):
+            assert plm.set_phase(levels[1], rows=(272, 816)) is levels[1]
+            expected[272:816] = levels[1][272:816]
+            np.testing.assert_array_equal(alp.displayed, expected)
+            np.testing.assert_array_equal(as_numpy(plm.display), levels[1])
+            assert alp.running is None and alp.shown[-1] == 8
+
+        with subtests.test("one upload of the band alone, counted in half rows"):
+            assert alp.puts[puts:] == [(200, 8)]
+            assert alp.line_puts == [(8, 1, 544, 1088)]
+
+        with subtests.test("bands accumulate, up to the edges of the display"):
+            for rows in ((0, 1), (1087, 1088), (800, 1000)):
+                plm.set_phase(levels[2], rows=rows)
+                expected[slice(*rows)] = levels[2][slice(*rows)]
+                np.testing.assert_array_equal(alp.displayed, expected)
+            assert alp.line_puts[-3:-1] == [(8, 1, 0, 2), (8, 1, 2174, 2)]
+
+        with subtests.test("the other rows are the scratch frame's after a stored frame too"):
+            plm.set_frame(0, levels[3])
+            plm.set_phase(frame=0)
+            plm.set_phase(levels[2], rows=np.array([10, 20]))
+            expected[10:20] = levels[2][10:20]
+            np.testing.assert_array_equal(alp.displayed, expected)
+            assert plm.display is not None
+
+        with subtests.test("a non-blocking band retries while the sequence is in use"):
+            alp.put_refusals = 3
+            plm.set_phase(levels[4], rows=(272, 816), block=False)
+            assert alp.put_refusals == 0 and alp.running is not None
+            plm._wait_for_idle()
+            expected[272:816] = levels[4][272:816]
+            np.testing.assert_array_equal(alp.displayed, expected)
+
+        with subtests.test("a write without rows uploads every row through AlpSeqPut"):
+            (puts, line_puts) = (len(alp.puts), len(alp.line_puts))
+            plm.set_phase(levels[3])
+            np.testing.assert_array_equal(alp.displayed, levels[3])
+            assert len(alp.puts) == puts + 1 and len(alp.line_puts) == line_puts
+
+        with subtests.test("rejected rows leave a running loop alone"):
+            self._fill(plm, 3)
+            plm.set_phase(frame=range(3), repeat=0)
+            (halts, puts) = (alp.proj_halts, len(alp.puts))
+            for rows in ((816, 272), (5, 5), (-1, 5), (0, 1089), (0, 5, 9)):
+                with pytest.raises(ValueError, match="rows"):
+                    plm.set_phase(levels[0], rows=rows)
+            for rows in ((0.5, 4), 5):
+                with pytest.raises(TypeError):
+                    plm.set_phase(levels[0], rows=rows)
+            assert alp.proj_halts == halts and len(alp.puts) == puts
+            assert alp.running is not None
+            plm.set_phase(levels[3])
+
+        with subtests.test("a segment uploads a band of the whole display"):
+            (left, right) = plm.segment(2)
+            left.set_phase(levels[0][:, :1024], rows=(272, 816))
+            np.testing.assert_array_equal(alp.displayed, levels[3])
+            right.set_phase(levels[1][:, 1024:], rows=(272, 816))
+            expected = levels[3].copy()
+            expected[272:816, :1024] = levels[0][272:816, :1024]
+            expected[272:816, 1024:] = levels[1][272:816, 1024:]
+            np.testing.assert_array_equal(alp.displayed, expected)
+            assert alp.line_puts[-1] == (8, 1, 544, 1088)
+
+        with subtests.test("a segment plays stored frames without blocking"):
+            assert left.set_phase(frame=range(3), block=False) is None
+            assert alp.running is not None and alp.shown[-3:] == [0, 1, 2]
+            left.set_phase(frame=1)
+            assert alp.running is None and alp.shown[-1] == 1
 
         plm.close()
 
@@ -2200,6 +2617,80 @@ class TestVialuxPLM:
                 plm.set_phase(self._phase(1))
 
         plm.close()
+
+    def test_measure(self, alp, subtests):
+        """measure() plays stored frames once into a camera on the frame synch."""
+        plm = vialux.PLM(wav_um=0.488)
+        self._fill(plm, 4)
+        cam = _SynchedCamera(alp)
+        fs = CameraSLM(cam, plm)
+        frametime_s = plm.get_frametime()
+
+        def frames(images):
+            assert np.all(images == images[..., :1, :1])
+            return images[..., 0, 0].tolist()
+
+        with subtests.test("a sequence plays once and returns the image of each frame"):
+            plm.set_phase(None)
+            (starts, flushes) = (len(alp.starts), cam.flushes)
+            images = fs.measure(frame=[2, 0, 3, 1])
+            assert images.shape == (4, 4, 8) and frames(images) == [2, 0, 3, 1]
+            assert len(alp.starts) == starts + 1 and cam.flushes == flushes + 1
+            assert cam.playing[-4], "the images are read while the sequence plays"
+
+        with subtests.test("at the camera's frame time, leaving the SLM's as it was"):
+            assert self._seq(alp)["timing"][0] == 2000
+            assert plm.get_frametime() == frametime_s
+
+        with subtests.test("at the SLM's frame time when that is the longer"):
+            plm.set_frametime(5e-3)
+            assert frames(fs.measure(frame=range(3))) == [0, 1, 2]
+            assert self._seq(alp)["timing"][0] == 5000 and plm.get_frametime() == 5e-3
+            plm.set_frametime(frametime_s)
+
+        with subtests.test("a segment plays through its parent"):
+            left = plm.segment(2)[0]
+            assert frames(CameraSLM(cam, left).measure(frame=[3, 2])) == [3, 2]
+            assert plm.get_frametime() == frametime_s
+
+        with subtests.test("a frame which never arrives raises once, restoring the frame time"):
+            (cam.fail, cam.grabs) = (True, 0)
+            with pytest.raises(RuntimeError, match="no frame"):
+                fs.measure(frame=range(3))
+            assert cam.grabs == 1 and plm.get_frametime() == frametime_s
+            cam.fail = False
+            cam.flush()
+
+        with subtests.test("one frame, or one pattern, is the oldest unread image"):
+            assert frames(fs.measure(frame=2)) == 2
+            flushes = cam.flushes
+            assert frames(fs.measure(self._phase(0))) == 8
+            assert frames(fs.measure(self._levels(1))) == 8
+            plm.set_phase(frame=1)
+            assert frames(fs.measure(frame=3)) == 1 and cam.flushes == flushes
+            cam.flush()
+
+        with subtests.test("a camera without the input trigger sees one frame at a time"):
+            cam._input_trigger = False
+            starts = len(alp.starts)
+            assert frames(fs.measure(frame=[1, 2])) == [1, 2]
+            assert len(alp.starts) == starts + 2
+
+        plm.close()
+
+        with subtests.test("as does an SLM which holds its frames on the host"):
+
+            class Blocking(SimulatedSLM):
+                def _set_phase_hw(self, display, block=True):
+                    shown.shown.append(int(display[0, 0]))
+
+            shown = types.SimpleNamespace(shown=[], running=None)
+            slm = Blocking(resolution=(32, 32))
+            for level in range(3):
+                slm.set_frame(level, np.full(slm.shape, level, dtype=slm.dtype))
+            fs = CameraSLM(_SynchedCamera(shown), slm)
+            assert frames(fs.measure(frame=[2, 0, 1])) == [2, 0, 1]
+            slm.close()
 
     def test_settings_keep_the_pattern(self, alp, subtests):
         """Timing and synch settings leave the held pattern displayed."""

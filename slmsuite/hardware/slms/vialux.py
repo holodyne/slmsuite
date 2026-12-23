@@ -58,6 +58,7 @@ it at random when loading the DMD, while displaying patterns correctly. See
 """
 
 import ctypes
+import operator
 import os
 import time
 from enum import IntEnum
@@ -184,6 +185,10 @@ ALP_SLAVE = 2302
 
 _SEQ_REPEAT_MAX = 1048576  # Section 2.8 of the ALP-5.1 API description.
 
+ALP_PUT_LINES = 1  # TransferMode of tAlpLinePut.
+# Lines of tAlpLinePut per row: the V-9903P counts half rows, as seen by uploading bands.
+_LINES_PER_ROW = 2
+
 
 class _FlutWrite(ctypes.Structure):
     """``tFlutWrite`` of ``alp.h``: frame lookup table entries to transfer."""
@@ -195,16 +200,29 @@ class _FlutWrite(ctypes.Structure):
     ]
 
 
+class _LinePut(ctypes.Structure):
+    """``tAlpLinePut`` of ``alp.h``: the lines of each frame which ``AlpSeqPutEx`` transfers."""
+
+    _fields_: ClassVar = [
+        ("TransferMode", ctypes.c_int32),
+        ("PicOffset", ctypes.c_int32),
+        ("PicLoad", ctypes.c_int32),
+        ("LineOffset", ctypes.c_int32),
+        ("LineLoad", ctypes.c_int32),
+    ]
+
+
 class PLM(_PLMModel, SLM):
     """
     Interfaces with ViALUX's Phase Light Modulators (PLMs), such as the V-9903P.
 
     The ALP's memory holds :attr:`frame_count` frames, which :meth:`set_frame` writes and
     :meth:`set_phase` displays, singly or as a sequence in any order at the frame time
-    of :meth:`set_frametime`. A direct write uploads to a reserved frame and displays it.
-    Either way, the ALP shows each frame for one frame time and then idles while the
-    PLM holds the last one, so a partially uploaded pattern is never displayed. Any
-    write or setting ends a sequence in progress after its current pass.
+    of :meth:`set_frametime`. A direct write uploads to a reserved frame and displays it;
+    ``set_phase(phase, rows=(first, stop))`` uploads only those rows of a pattern which
+    is otherwise unchanged. Either way, the ALP shows each frame for one frame time and
+    then idles while the PLM holds the last one, so a partially uploaded pattern is never
+    displayed. Any write or setting ends a sequence in progress after its current pass.
 
     Attributes
     ----------
@@ -405,6 +423,7 @@ class PLM(_PLMModel, SLM):
             "AlpSeqTiming": [alp_id, alp_id, i32, i32, i32, i32, i32],
             "AlpSeqInquire": [alp_id, alp_id, i32, p_i32],
             "AlpSeqPut": [alp_id, alp_id, i32, i32, ctypes.c_void_p],
+            "AlpSeqPutEx": [alp_id, alp_id, ctypes.c_void_p, ctypes.c_void_p],
             "AlpProjStart": [alp_id, alp_id],
             "AlpProjStartCont": [alp_id, alp_id],
             "AlpProjHalt": [alp_id],
@@ -608,19 +627,31 @@ class PLM(_PLMModel, SLM):
         """Display the held frame again, as after :meth:`_halt`."""
         self._start(np.array([self._held]))
 
-    def _put(self, display, frame):
-        """Upload levels, or a stack of them, into the sequence starting at frame ``frame``."""
+    def _put(self, display, frame, rows=None):
+        """
+        Upload levels, or a stack of them, into the sequence starting at frame ``frame``:
+        every row, or only the rows from ``rows[0]`` up to ``rows[1]``.
+        """
+        if rows is not None:
+            display = display[..., rows[0] : rows[1], :]
         display = np.ascontiguousarray(as_numpy(display), dtype=np.uint8)
         count = len(display) if display.ndim == 3 else 1
         data = display.ctypes.data_as(ctypes.c_void_p)
+        if rows is None:
+            (call, where) = ("AlpSeqPut", (int(frame), count))
+        else:
+            (offset, load) = (_LINES_PER_ROW * rows[0], _LINES_PER_ROW * (rows[1] - rows[0]))
+            lines = _LinePut(ALP_PUT_LINES, int(frame), count, offset, load)
+            (call, where) = ("AlpSeqPutEx", (ctypes.byref(lines),))
+        put = getattr(self._lib, call)
         deadline = time.perf_counter() + self.switch_timeout_s + self._pass_s
 
         # The ALP idles at once when a sequence is ended, but refuses uploads until its pass is over.
         while True:
-            ret = self._lib.AlpSeqPut(self._device, self._sequence, int(frame), count, data)
+            ret = put(self._device, self._sequence, *where, data)
             if ret != _ALPReturn.SEQ_IN_USE or time.perf_counter() > deadline:
                 break
-        self._check(ret, "AlpSeqPut")
+        self._check(ret, call)
 
     def _start(self, order, repeat=1, block=True):
         """
@@ -691,7 +722,7 @@ class PLM(_PLMModel, SLM):
         for run in runs:
             self._put(np.stack([as_numpy(displays[i]) for i in run]), frames[run[0]])
 
-    def _set_phase_hw(self, display, block=True):
+    def _set_phase_hw(self, display, block=True, rows=None):
         """
         Hardware-specific implementation. See :meth:`.SLM._set_phase_hw`.
 
@@ -703,9 +734,22 @@ class PLM(_PLMModel, SLM):
             Whether to wait until the PLM has displayed the frame before returning.
             If ``False``, or while :meth:`set_input_trigger` is enabled, returns once the
             frame is started.
+        rows : (int, int) OR None
+            First row and one past the last row to upload, for a pattern that differs
+            from the previous direct write only there: the PLM shows the other rows as
+            earlier direct writes left them, whatever ``display`` holds. If ``None``,
+            uploads every row.
         """
+        if rows is not None:
+            rows = tuple(operator.index(row) for row in rows)
+            if len(rows) != 2 or not 0 <= rows[0] < rows[1] <= self.shape[0]:
+                raise ValueError(
+                    f"rows must be (first, stop) with 0 <= first < stop <= {self.shape[0]}; "
+                    f"got {rows}."
+                )
+
         self._stop()
-        self._put(display, self._scratch)
+        self._put(display, self._scratch, rows)
         self._start(np.array([self._scratch]), block=block)
 
     def _set_phase_frame_hw(self, frame, repeat=1, block=True):

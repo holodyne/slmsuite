@@ -110,6 +110,66 @@ class CameraSLM(_Loggable):
         _Loggable.__init__(self)
         self.log_state()
 
+    def measure(self, phase=None, frame=None):
+        """
+        Displays patterns, or stored frames, on the SLM and returns the camera image of each.
+
+        A pattern is displayed with :meth:`~slmsuite.hardware.slms.slm.SLM.set_phase` and
+        imaged with :meth:`~slmsuite.hardware.cameras.camera.Camera.get_image`, without a
+        flush: a camera under an input trigger returns its oldest unread frame, so
+        :meth:`~slmsuite.hardware.cameras.camera.Camera.flush` it once after other writes.
+        Where the SLM plays sequences and its output trigger drives the camera's input
+        trigger, a sequence of frames is played once, after a flush, at the longer of the
+        SLM's frame time and the camera's exposure period, and read with
+        :meth:`~slmsuite.hardware.cameras.camera.Camera.get_images`.
+
+        Parameters
+        ----------
+        phase : numpy.ndarray OR cupy.ndarray OR Hologram OR None
+            Pattern to display; see :meth:`~slmsuite.hardware.slms.slm.SLM.set_phase`.
+            A stack ``(count, height, width)`` or a sequence of patterns is displayed
+            one pattern at a time.
+        frame : int OR array_like of int OR None
+            Frame, or 1D sequence of frames, stored by
+            :meth:`~slmsuite.hardware.slms.slm.SLM.set_frame` to display in place of
+            ``phase``.
+
+        Returns
+        -------
+        numpy.ndarray
+            The image of the pattern, or the stack ``(count, height, width)`` of the
+            images of ``count`` patterns, in order.
+
+        Raises
+        ------
+        ValueError
+            If both ``phase`` and ``frame`` are given.
+        """
+        if frame is None:
+            if phase is None or hasattr(phase, "get_phase") or getattr(phase, "ndim", 0) == 2:
+                self.slm.set_phase(phase)
+                return self.cam.get_image()
+            return np.stack([self.measure(pattern) for pattern in phase])
+
+        if phase is not None:
+            raise ValueError("measure takes phase or frame, not both.")
+        if np.ndim(frame) == 0:
+            self.slm.set_phase(frame=frame)
+            return self.cam.get_image()
+        if not (self.cam._input_trigger and self.slm.frame_memory and self.slm._set_phase_hw_block):
+            return np.stack([self.measure(frame=index) for index in frame])
+
+        # The frame time is the parent's for a segment.
+        timed = getattr(self.slm, "parent", self.slm)
+        frametime_s = timed.get_frametime()
+        self.cam.flush()
+        try:
+            timeout_s = 1 + timed.set_frametime(max(frametime_s, self.cam.get_exposure_period()))
+            self.slm.set_phase(frame=frame, block=False)
+            return self.cam.get_images(len(frame), timeout_s=timeout_s)
+        finally:
+            timed.set_frametime(frametime_s)
+
     def plot(
         self,
         phase=None,

@@ -3,6 +3,7 @@ Unit tests for the Camera base class, exercised through SimulatedCamera.
 """
 
 import logging
+import types
 
 import numpy as np
 import pytest
@@ -596,6 +597,30 @@ class TestCamera:
             with pytest.raises(ValueError, match="2D or 3D"):
                 cam._get_image_hw_tolerant(0)
 
+    def test_input_trigger(self, slm, subtests):
+        """A camera without an input trigger says so; under one, a capture is tried once."""
+        cam = _FlakyCamera(slm, resolution=(64, 48), capture_attempts=3)
+
+        with subtests.test("the base camera has no input trigger or exposure period"):
+            with pytest.raises(NotImplementedError, match="input triggering"):
+                cam.set_input_trigger(True)
+            with pytest.raises(NotImplementedError, match="exposure timing"):
+                cam.get_exposure_period()
+
+        with subtests.test("a failed capture is retried without an input trigger"):
+            for capture in (cam.get_image, lambda: cam.get_images(2)):
+                cam.failures = 1
+                capture()
+                assert cam.failures == 0
+
+        with subtests.test("under an input trigger a failed capture raises at once"):
+            cam._input_trigger = True
+            for capture in (cam.get_image, lambda: cam.get_images(2)):
+                cam.failures = 2
+                with pytest.raises(RuntimeError, match="1 failures left"):
+                    capture()
+                assert cam.failures == 1
+
     def test_get_image_hdr_analysis(self, subtests):
         """get_image_hdr_analysis() recovers the base exposure from a stack of doublings."""
         base = np.linspace(0, 200, 100).reshape(10, 10)
@@ -872,18 +897,419 @@ class TestCamera:
             f"{sorted(driver.__abstractmethods__)} abstract, so it cannot be instantiated."
         )
 
-    @pytest.mark.parametrize("software", [True, False])
-    def test_flir_flush(self, software):
-        """A software-triggered FLIR has no frames to flush; an externally triggered one does."""
-        from slmsuite.hardware.cameras.flir import FLIR
 
-        cam = FLIR.__new__(FLIR)
-        cam._trigger_is_software = software
-        cam._flush_iterations = 2
-        cam._exposure_s = 0.0
-        grabs = []
-        cam._get_image_hw_tolerant = lambda timeout_s: grabs.append(timeout_s)
+class _FakeNodes:
+    """GenICam nodes, made as they are named, logging what is written to them."""
 
-        cam.flush()
+    class Node:
+        def __init__(self, log, name):
+            (self.log, self.name) = (log, name)
+            (self.value, self.low, self.high, self.access) = (0, 0, 2**31, "RW")
 
-        assert len(grabs) == (0 if software else 2)
+        def GetAccessMode(self):
+            return self.access
+
+        def GetValue(self):
+            return self.value
+
+        def GetMin(self):
+            return self.low
+
+        def GetMax(self):
+            return self.high
+
+        def GetInc(self):
+            return 1
+
+        def ToString(self):
+            return str(self.value).rsplit("_", 1)[-1]
+
+        def SetValue(self, value):
+            if self.access != "RW":
+                raise _FakeSpin.SpinnakerException(f"{self.name} is not writable")
+            self.value = value
+            self.log.append((self.name, value))
+
+    def __init__(self, log):
+        self.log = log
+        self.nodes = {}
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return self.nodes.setdefault(name, self.Node(self.log, name))
+
+
+class _FakeSpinCamera(_FakeNodes):
+    """A PySpin camera: its nodes, and frames which carry their count (modulo 256) as level."""
+
+    def __init__(self):
+        super().__init__([])
+        self.TLStream = _FakeNodes(self.log)
+        self.TLStream.StreamBufferCountManual.high = 5000
+        self.TriggerSoftware = types.SimpleNamespace(Execute=self.expose)
+        self.streaming = False
+        self.frames = []
+        self.exposed = 0
+        self.waits = []
+        self.endless = False
+        values = {"WidthMax": 256, "HeightMax": 64, "BinningHorizontal": 1, "BinningVertical": 1}
+        values.update({"DeviceSerialNumber": "fake", "AcquisitionResultingFrameRate": 400.0})
+        values.update({"AcquisitionFrameRateEnable": True, "LineInverter": True})
+        values.update({"Width": 256, "Height": 64, "ExposureTime": 100.0})
+        for name, value in values.items():
+            getattr(self, name).value = value
+        (self.ExposureTime.low, self.TriggerDelay.low) = (29.0, 53.0)
+
+    def Init(self):
+        pass
+
+    def GetNodeMap(self):
+        return types.SimpleNamespace(GetNode=lambda name: getattr(self, name))
+
+    GetTLDeviceNodeMap = GetNodeMap
+
+    def IsStreaming(self):
+        return self.streaming
+
+    def BeginAcquisition(self):
+        self.streaming = True
+        self.log.append(("BeginAcquisition", None))
+
+    def EndAcquisition(self):
+        self.streaming = False
+        self.frames.clear()
+        self.log.append(("EndAcquisition", None))
+
+    def expose(self, count=1, lost=False, incomplete=False):
+        """Expose ``count`` frames; a lost one never reaches the stream."""
+        mono8 = self.PixelFormat.value == "PixelFormat_Mono8"
+        shift = 0 if mono8 else 16 - int(self.AdcBitDepth.ToString()[3:])
+        for _ in range(count):
+            self.exposed += 1
+            image = np.full(
+                (self.Height.value, self.Width.value),
+                (self.exposed % 256) << shift,
+                dtype=np.uint8 if mono8 else np.uint16,
+            )
+            if not lost:
+                self.frames.append((self.exposed, image, incomplete))
+
+    def GetNextImage(self, timeout_ms):
+        self.waits.append(timeout_ms)
+        if self.endless:
+            self.expose()
+        if not self.frames:
+            raise _FakeSpin.SpinnakerException("timeout")
+        (count, image, incomplete) = self.frames.pop(0)
+        return types.SimpleNamespace(
+            IsIncomplete=lambda: incomplete,
+            GetImageStatus=lambda: 9,
+            GetNDArray=lambda: image,
+            GetFrameID=lambda: count,
+            Release=lambda: None,
+        )
+
+
+class _FakeSpin:
+    """PySpin over one :class:`_FakeSpinCamera`: an enumeration value is its own name."""
+
+    RW = "RW"
+    CStringPtr = CIntegerPtr = staticmethod(lambda node: node)
+    IsReadable = IsWritable = staticmethod(lambda node: True)
+
+    class SpinnakerException(Exception):
+        pass
+
+    def __init__(self, camera):
+        cameras = types.SimpleNamespace(
+            GetSize=lambda: 1, GetByIndex=lambda index: camera, Clear=lambda: None
+        )
+        sdk = types.SimpleNamespace(GetCameras=lambda: cameras)
+        self.System = types.SimpleNamespace(GetInstance=lambda: sdk)
+
+    def __getattr__(self, name):
+        if name.startswith(("__", "TriggerSource_Line9")):
+            raise AttributeError(name)
+        return name
+
+
+class TestFLIR:
+    """Tests for the FLIR driver against fake PySpin nodes and frames."""
+
+    @pytest.fixture
+    def flir(self, monkeypatch):
+        from slmsuite.hardware.cameras import flir
+
+        fake = _FakeSpinCamera()
+        monkeypatch.setattr(flir, "PySpin", _FakeSpin(fake))
+        monkeypatch.setattr(flir.FLIR, "sdk", None)
+        cam = flir.FLIR()
+        del fake.log[:], fake.waits[:]
+        return (cam, fake)
+
+    @staticmethod
+    def _levels(images):
+        """The count which each image of a stack carries."""
+        assert np.all(images == images[..., :1, :1])
+        return images[..., 0, 0].tolist()
+
+    def test_init(self, flir, subtests):
+        """The camera opens software-triggered, 12-bit, with a stream sized to its frame."""
+        (cam, fake) = flir
+
+        with subtests.test("a capture requests its own frame"):
+            assert cam.shape == (64, 256) and cam.bitdepth == 12 and cam.dtype == np.uint16
+            exposed = fake.exposed
+            assert self._levels(cam.get_image()) == exposed + 1 == fake.exposed
+
+        with subtests.test("the frame rate limiter is off while triggered"):
+            assert fake.TriggerMode.value == "TriggerMode_On"
+            assert fake.AcquisitionFrameRateEnable.value is False
+
+        with subtests.test("it is on, at the maximum rate, for a free-running camera"):
+            fake.TriggerMode.value = "TriggerMode_Off"
+            fake.AcquisitionFrameRate.high = 222.0
+            cam._configure_frame_rate()
+            assert fake.AcquisitionFrameRateEnable.value is True
+            assert fake.AcquisitionFrameRate.value == 222.0
+            fake.TriggerMode.value = "TriggerMode_On"
+            cam._configure_frame_rate()
+            assert fake.AcquisitionFrameRateEnable.value is False
+
+        with subtests.test("the stream delivers oldest first, from a fixed amount of memory"):
+            stream = fake.TLStream
+            assert stream.StreamBufferHandlingMode.value == "StreamBufferHandlingMode_OldestFirst"
+            assert stream.StreamBufferCountMode.value == "StreamBufferCountMode_Manual"
+            assert stream.StreamBufferCountManual.value == 2**26 // (2 * 64 * 256) == 2048
+
+    def test_stream_buffers(self, flir, subtests):
+        """The stream's buffer count follows the frame size, within the SDK's bounds."""
+        (cam, fake) = flir
+        count = fake.TLStream.StreamBufferCountManual
+
+        with subtests.test("a smaller window holds more frames, up to the stream's limit"):
+            cam.set_woi((0, 128, 0, 32))
+            assert (fake.Width.value, fake.Height.value) == (128, 32)
+            assert count.value == count.high == 5000
+            assert fake.streaming and fake.log[-1] == ("BeginAcquisition", None)
+            assert fake.log.index(("StreamBufferCountManual", 5000)) < len(fake.log) - 1
+
+        with subtests.test("a large frame keeps the SDK's default count"):
+            (fake.Width.value, fake.Height.value) = (5320, 3032)
+            cam._configure_stream_buffers()
+            assert count.value == 10
+
+        with subtests.test("a camera without the nodes is left as it is"):
+            count.access = "RO"
+            cam._configure_stream_buffers()
+            assert count.value == 10
+
+    def test_set_adc_bitdepth(self, flir, subtests):
+        """The digitization and the pixel format change together, with bitdepth and dtype."""
+        (cam, fake) = flir
+
+        def state():
+            return (
+                fake.PixelFormat.value[12:],
+                fake.AdcBitDepth.value[12:],
+                cam.get_adc_bitdepth(),
+                cam.bitdepth,
+                cam.dtype,
+                cam.bitresolution,
+            )
+
+        for args, expected in (
+            ((8,), ("Mono8", "Bit8", 8, 8, np.uint8, 256)),
+            ((12, 8), ("Mono8", "Bit12", 12, 8, np.uint8, 256)),
+            ((10, 8), ("Mono8", "Bit10", 10, 8, np.uint8, 256)),
+            ((10,), ("Mono16", "Bit10", 10, 10, np.uint16, 1024)),
+            ((12,), ("Mono16", "Bit12", 12, 12, np.uint16, 4096)),
+        ):
+            with subtests.test(f"set_adc_bitdepth{args}"):
+                del fake.log[:]
+                cam.set_adc_bitdepth(*args)
+                assert state() == expected
+                assert fake.log[0] == ("EndAcquisition", None)
+                assert fake.log[-1] == ("BeginAcquisition", None) and fake.streaming
+                frame_bytes = 64 * 256 * cam.dtype.itemsize
+                assert ("StreamBufferCountManual", 2**26 // frame_bytes) in fake.log
+                image = cam.get_image()
+                assert image.dtype == cam.dtype and self._levels(image) == fake.exposed
+
+        with subtests.test("unsupported depths leave the camera alone"):
+            del fake.log[:]
+            for args in ((14,), (8, 12), (12, 10), (9,)):
+                with pytest.raises(ValueError, match="Unsupported bitdepth"):
+                    cam.set_adc_bitdepth(*args)
+            assert not fake.log and cam.bitdepth == 12
+
+        with subtests.test("a free-running camera takes the new format's maximum rate"):
+            fake.TriggerMode.value = "TriggerMode_Off"
+            fake.AcquisitionFrameRate.high = 111.0
+            cam.set_adc_bitdepth(8)
+            assert fake.AcquisitionFrameRate.value == 111.0
+            fake.TriggerMode.value = "TriggerMode_On"
+
+        with subtests.test("acquisition restarts after a refused format"):
+            fake.AdcBitDepth.access = "RO"
+            with pytest.raises(_FakeSpin.SpinnakerException):
+                cam.set_adc_bitdepth(8)
+            assert fake.streaming
+
+    def test_set_input_trigger(self, flir, subtests):
+        """The input trigger is one line's edge; turning it off restores the software trigger."""
+        (cam, fake) = flir
+
+        with subtests.test("an unknown edge or line raises before the camera is touched"):
+            with pytest.raises(ValueError, match="edge"):
+                cam.set_input_trigger(True, edge="both")
+            with pytest.raises(ValueError, match="line"):
+                cam.set_input_trigger(True, line="Line9")
+            assert not fake.log
+
+        with subtests.test("the line, edge, delay and overlap are set with the trigger off"):
+            cam.set_input_trigger(True, delay_s=200e-6, overlap=True)
+            assert fake.log == [
+                ("EndAcquisition", None),
+                ("TriggerMode", "TriggerMode_Off"),
+                ("TriggerSource", "TriggerSource_Line2"),
+                ("TriggerActivation", "TriggerActivation_RisingEdge"),
+                ("LineSelector", "LineSelector_Line2"),
+                ("LineMode", "LineMode_Input"),
+                ("LineInverter", False),
+                ("TriggerOverlap", "TriggerOverlap_ReadOut"),
+                ("TriggerDelay", 200.0),
+                ("TriggerMode", "TriggerMode_On"),
+                ("AcquisitionFrameRateEnable", False),
+                ("BeginAcquisition", None),
+            ]
+
+        with subtests.test("triggered frames are read without a software trigger"):
+            fake.expose(2)
+            exposed = fake.exposed
+            assert self._levels(cam.get_images(2)) == [exposed - 1, exposed]
+            assert fake.exposed == exposed
+
+        with subtests.test("a window change leaves the limiter off"):
+            fake.AcquisitionFrameRateEnable.value = True
+            cam.set_woi((0, 128, 0, 32))
+            assert fake.AcquisitionFrameRateEnable.value is False
+
+        with subtests.test("another line and edge, with the delay raised to the shortest"):
+            fake.LineMode.access = "RO"
+            del fake.log[:]
+            cam.set_input_trigger(True, line="Line3", edge="falling")
+            written = dict(fake.log)
+            assert written["TriggerSource"] == "TriggerSource_Line3"
+            assert written["LineSelector"] == "LineSelector_Line3"
+            assert written["TriggerActivation"] == "TriggerActivation_FallingEdge"
+            assert written["TriggerOverlap"] == "TriggerOverlap_Off"
+            assert written["TriggerDelay"] == 53.0 and "LineMode" not in written
+
+        with subtests.test("off restores the software trigger"):
+            del fake.log[:]
+            cam.set_input_trigger(False, delay_s=1, overlap=True)
+            assert fake.log == [
+                ("EndAcquisition", None),
+                ("TriggerMode", "TriggerMode_Off"),
+                ("TriggerSource", "TriggerSource_Software"),
+                ("TriggerOverlap", "TriggerOverlap_Off"),
+                ("TriggerDelay", 53.0),
+                ("TriggerMode", "TriggerMode_On"),
+                ("AcquisitionFrameRateEnable", False),
+                ("BeginAcquisition", None),
+            ]
+            exposed = fake.exposed
+            assert self._levels(cam.get_image()) == exposed + 1
+
+        with subtests.test("acquisition restarts after a refused node"):
+            fake.TriggerDelay.access = "RO"
+            with pytest.raises(_FakeSpin.SpinnakerException):
+                cam.set_input_trigger(True)
+            assert fake.streaming
+
+    def test_get_exposure_period(self, flir):
+        """The exposure period is the camera's period, or its delay and exposure, with a margin."""
+        (cam, fake) = flir
+        assert cam.get_exposure_period() == pytest.approx(1 / 400 / 0.95)
+        (fake.TriggerDelay.value, fake.ExposureTime.value) = (200.0, 3000.0)
+        assert cam.get_exposure_period() == pytest.approx(3200e-6 / 0.95)
+
+    def test_triggered_stack(self, flir, subtests):
+        """A triggered stack is consecutive frames, read once; a gap raises."""
+        (cam, fake) = flir
+        cam.set_input_trigger(True)
+
+        def fails(match, waits):
+            del fake.waits[:]
+            with pytest.raises(RuntimeError, match=match):
+                cam.get_images(3)
+            assert len(fake.waits) == waits
+            fake.frames.clear()
+
+        with subtests.test("the frames return in order, into a buffer if given"):
+            fake.expose(5)
+            out = np.empty((3, 64, 256), dtype=np.uint16)
+            assert cam.get_images(3, out=out) is out
+            assert self._levels(out) == [fake.exposed - 4, fake.exposed - 3, fake.exposed - 2]
+            assert self._levels(cam.get_images(2)) == [fake.exposed - 1, fake.exposed]
+
+        with subtests.test("a frame which never arrives raises after one wait for it"):
+            fake.expose(2)
+            fails("Image 2 of 3", waits=3)
+            del fake.waits[:]
+            with pytest.raises(RuntimeError, match="timeout"):
+                cam.get_image()
+            assert len(fake.waits) == 1
+
+        with subtests.test("a frame which the stream lost raises"):
+            fake.expose(1)
+            fake.expose(2, lost=True)
+            fake.expose(2)
+            fails("Image 1 of 3 follows 2 lost frames", waits=2)
+
+        with subtests.test("an incomplete frame raises"):
+            fake.expose(1)
+            fake.expose(1, incomplete=True)
+            fails("Image 1 of 3: Image incomplete", waits=2)
+
+        with subtests.test("a software-triggered stack retries a frame, not the stack"):
+            cam.set_input_trigger(False)
+            spoiled = iter([False, True, False])
+            fake.TriggerSoftware.Execute = lambda: fake.expose(incomplete=next(spoiled))
+            del fake.waits[:]
+            assert cam.get_images(2).shape == (2, 64, 256)
+            assert len(fake.waits) == 3
+
+    def test_flush(self, flir, subtests):
+        """A flush discards what an input trigger delivered; a software trigger has nothing."""
+        (cam, fake) = flir
+
+        with subtests.test("a software-triggered camera has no frames to flush"):
+            cam.flush()
+            assert not fake.waits
+
+        with subtests.test("a free-running camera cycles two frames"):
+            cam._trigger_is_software = False
+            fake.expose(3)
+            cam.flush()
+            assert len(fake.waits) == 2 and len(fake.frames) == 1
+            fake.frames.clear()
+
+        cam.set_input_trigger(True)
+        wait_ms = int(np.ceil(1e3 / 400 / 0.95))
+
+        with subtests.test("triggered frames are discarded until a frame time passes empty"):
+            fake.expose(3)
+            del fake.waits[:]
+            cam.flush()
+            assert fake.waits == [wait_ms] * 4 and not fake.frames
+            fake.expose(1)
+            assert self._levels(cam.get_image()) == fake.exposed
+
+        with subtests.test("a camera which keeps delivering is flushed for the timeout only"):
+            fake.endless = True
+            del fake.waits[:]
+            cam.flush(timeout_s=0.05)
+            assert len(fake.waits) > 1

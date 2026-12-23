@@ -257,6 +257,7 @@ class SLM(_Common, ABC):
         # Phase and display caches for user reference.
         self._phase = self.xp.zeros(self.shape, dtype=np.float32)
         self._display = self.xp.zeros(self.shape, dtype=self.dtype)
+        self._levels = None  # Integer data of the last write, until the caches are filled from it.
 
         # By default, target wavelength is the design wavelength
         self.wav_um = float(wav_um)
@@ -882,16 +883,18 @@ class SLM(_Common, ABC):
         """
         xp = self.xp
         if self.lut is not None:
-            level_phase = self._gamma_sign * 2 * np.pi * xp.asarray(self.gamma, dtype=xp.float32)
-            return xp.mod(level_phase, 2 * np.pi)[gray]
+            level_phase = xp.mod(self._gamma_sign * 2 * np.pi * xp.asarray(self.gamma), 2 * np.pi)
+            return level_phase.astype(xp.float32)[gray]
 
         gray = xp.asarray(gray).astype(xp.float32)
         if self.phase_scaling == 1:
             # _phase2gray shifts by one level so that phase zero lands on the top level.
             realized = (gray + 1) * (self._gamma_sign * 2 * np.pi / self.bitresolution)
         else:
-            realized = (gray - (self.bitresolution - 1)) * (
-                -2 * np.pi / (self.bitresolution * self.phase_scaling)
+            # Zero phase is the top level for decreasing phase delay, the bottom one otherwise.
+            zero = self.bitresolution - 1 if self._gamma_sign == -1 else 0
+            realized = (gray - zero) * (
+                self._gamma_sign * 2 * np.pi / (self.bitresolution * self.phase_scaling)
             )
         return xp.mod(realized, 2 * np.pi).astype(xp.float32)
 
@@ -933,7 +936,8 @@ class SLM(_Common, ABC):
         :class:`.SLM`, the ``phase`` argument is error-checked and processed into
         the integer array ``display`` that is passed to :meth:`_set_phase_hw()`.
         When integer data is passed to :meth:`set_phase` instead of floating point, it
-        is passed directly to :meth:`_set_phase_hw()` as ``display``.
+        is passed directly to :meth:`_set_phase_hw()` as ``display``, on the host if the
+        caller holds it there.
         We call this parameter ``display`` to distinguish it from the (potentially)
         floating point ``phase`` parameter of :meth:`set_phase`.
 
@@ -1019,8 +1023,17 @@ class SLM(_Common, ABC):
         For most SLMs, this is a no-op, but for some SLMs (e.g. :class:`.texasinstruments.PLM`),
         this is a more complicated step to convert from grayscale to an electrode bitmap.
         """
-        self.xp.copyto(self._display, gray)
-        return self._display
+        return gray
+
+    def _realize(self):
+        """Fills :attr:`phase` and :attr:`display` from the integer data of the last write."""
+        if self._levels is not None:
+            levels = as_backend(self._levels, self.xp)
+            self.xp.copyto(self._phase, self._gray2phase(levels))
+            display = self._gray2display(levels)
+            if display is not self._display:
+                self.xp.copyto(self._display, display)
+            self._levels = None
 
     def _phase2display(self, phase, phase_correct=None):
         """
@@ -1044,32 +1057,27 @@ class SLM(_Common, ABC):
         if hasattr(phase, "get_phase"):
             phase = phase.get_phase()
 
-        if phase is not None:
-            # Move the data onto this SLM's backend; numpy cannot read GPU memory.
+        host_levels = isinstance(phase, np.ndarray) and np.issubdtype(phase.dtype, np.integer)
+        if phase is not None and not host_levels:
+            # Move the data onto this SLM's backend; integer data on the host stays for the driver.
             phase = as_backend(phase, xp)
 
         if phase is not None and np.issubdtype(phase.dtype, np.integer):
             # Integer data is passed to the SLM directly, without quantizing or wrapping.
             if phase.dtype != self.dtype:
                 raise TypeError(f"Unexpected integer type {phase.dtype}. Expected {self.dtype}.")
-            if xp.any(phase >= self.bitresolution):
+            if phase.max() >= self.bitresolution:
                 raise TypeError(
                     f"Integer data must be within the bitdepth ({self.bitdepth}-bit) of the SLM."
                 )
             if phase.shape != self.shape:
                 phase = toolbox.unpad(phase, self.shape)
 
+            # The phase that the integer data realizes is computed when read.
+            self._levels = phase
             display = self._gray2display(phase)
-
-            # Record the phase that the integer data realizes.
-            if self.gamma is None:
-                realized = phase * (
-                    self._gamma_sign * 2 * np.pi / self.phase_scaling / self.bitresolution
-                )
-            else:
-                realized = self._gamma_sign * 2 * np.pi * self.gamma[phase]
-            xp.copyto(self._phase, xp.mod(realized, 2 * np.pi))
         else:
+            self._levels = None
             if phase is None:
                 self._phase.fill(0)
             else:
@@ -1082,13 +1090,16 @@ class SLM(_Common, ABC):
             if phase_correct and ("phase" in self.source):
                 self._phase += as_backend(self._get_source_phase(), xp)
 
-            display = self._format_phase_hw(self._phase)
+            display = self._display = self._format_phase_hw(self._phase)
 
         return display
 
     @property
     def phase(self):
-        return None if self._memory_displayed else self._phase
+        if self._memory_displayed:
+            return None
+        self._realize()
+        return self._phase
 
     @phase.setter
     def phase(self, value):
@@ -1096,7 +1107,10 @@ class SLM(_Common, ABC):
 
     @property
     def display(self):
-        return None if self._memory_displayed else self._display
+        if self._memory_displayed:
+            return None
+        self._realize()
+        return self._display
 
     @display.setter
     def display(self, value):
@@ -1105,6 +1119,7 @@ class SLM(_Common, ABC):
     @property
     def _viewer_frame(self):
         """The current phase in the gray levels that the viewer's color range spans."""
+        self._realize()
         factor = self.phase_scaling * self.bitresolution / (2 * np.pi)
         return as_numpy((self._phase * factor % self.bitresolution).astype(self.dtype))
 
@@ -1204,14 +1219,16 @@ class SLM(_Common, ABC):
                This is error-checked such that bits with greater significance than the
                bitdepth of the SLM are zero (e.g. the final 6 bits of 16 bit data for a
                10-bit SLM). Integer data with type different from :attr:`display` leads
-               to a TypeError.
+               to a TypeError. The array is handed to the SLM as given, without a
+               copy, and :attr:`phase` and :attr:`display` are computed from it when
+               first read: they follow an array which is rewritten in place before then.
 
             Usually, an **exact** stored copy of the data passed by the user
             under ``phase`` is stored in the attribute :attr:`phase`. When
             :attr:`phase_scaling` is one and no :attr:`lut` is set, this copy is
             rounded to a whole number of levels. If the data was cropped, then the
-            cropped data is stored, etc. If integer data was passed, the equivalent
-            floating point phase is computed and stored in the attribute :attr:`phase`.
+            cropped data is stored, etc. If integer data was passed, :attr:`phase` is
+            the phase which :meth:`set_phase` converts to that data.
         phase_correct : bool OR None
             Whether to add wavefront correction to the pattern. This correction
             is stored in
@@ -1259,8 +1276,9 @@ class SLM(_Common, ABC):
         Returns
         -------
         numpy.ndarray OR cupy.ndarray OR None
-           :attr:`~slmsuite.hardware.slms.slm.SLM.display`: the integer data sent to the
-           SLM, or ``None`` while hardware frame memory is displayed.
+           The integer data sent to the SLM, as
+           :attr:`~slmsuite.hardware.slms.slm.SLM.display` holds it, or ``None`` while
+           hardware frame memory is displayed.
 
         Raises
         ------
@@ -1297,8 +1315,8 @@ class SLM(_Common, ABC):
         if frame is None:
             if repeat != 1:
                 raise ValueError("repeat applies to displaying stored frames (frame=...).")
-            self._display = self._phase2display(phase, phase_correct)
-            self._set_phase_hw(self._display, **kwargs)
+            display = self._phase2display(phase, phase_correct)
+            self._set_phase_hw(display, **kwargs)
             self._memory_displayed = False
         else:
             if phase is not None or phase_correct is not None:
@@ -1318,6 +1336,7 @@ class SLM(_Common, ABC):
                 frame = int(frame)
 
             if self.frame_memory:
+                display = None
                 self._set_phase_frame_hw(frame, repeat, **kwargs)
                 self._memory_displayed = True
             else:
@@ -1326,9 +1345,11 @@ class SLM(_Common, ABC):
                 if frame not in self._frames:
                     raise IndexError(f"Frame {frame} has not been stored.")
                 (stored_phase, stored_display) = self._frames[frame]
+                self._levels = None
                 self.xp.copyto(self._phase, stored_phase)
                 self.xp.copyto(self._display, stored_display)
-                self._set_phase_hw(self._display, **kwargs)
+                display = self._display
+                self._set_phase_hw(display, **kwargs)
                 self._memory_displayed = False
 
         # For accurate settle, reset the time to be after the data has actually been sent to the SLM.
@@ -1349,7 +1370,7 @@ class SLM(_Common, ABC):
             if time_remaining > 0:
                 time.sleep(time_remaining)
 
-        return self.display
+        return None if self._memory_displayed else display
 
     def write(
         self,
@@ -1405,7 +1426,7 @@ class SLM(_Common, ABC):
             )
 
         # Process into fresh buffers, leaving what is displayed in phase and display.
-        held = (self._phase, self._display)
+        held = (self._phase, self._display, self._levels)
         stored = []
         try:
             for phase in phases:
@@ -1413,9 +1434,12 @@ class SLM(_Common, ABC):
                     self._phase = self.xp.empty_like(held[0])
                 self._display = self.xp.zeros_like(held[1])  # Formatters may skip a margin.
                 display = self._phase2display(phase, phase_correct)
+                if not self.frame_memory:  # The host keeps a copy of integer data, and its phase.
+                    self._realize()
+                    display = self._display
                 stored.append((self._phase, display))
         finally:
-            (self._phase, self._display) = held
+            (self._phase, self._display, self._levels) = held
 
         if self.frame_memory:
             self._set_frames_hw([display for (_, display) in stored], frames)
@@ -1499,6 +1523,7 @@ class SLM(_Common, ABC):
 
         display = self.xp.asarray(data["display"])
         self._phase = self.xp.asarray(data["phase"], dtype=np.float32)
+        self._levels = None
 
         self._set_phase_hw(display)
         self._memory_displayed = False
@@ -2154,6 +2179,7 @@ class SLM(_Common, ABC):
         """
         self.logger.info("Testing %s.", self.name)
 
+        self._realize()
         orig_phase = self._phase.copy()
         count = 20
         phase = np.random.rand(count, *self.shape) * 2 * np.pi

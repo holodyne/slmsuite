@@ -9,6 +9,7 @@ details on alternative approaches using the full Spinnaker API.
 
 """
 
+import time
 import warnings
 
 import numpy as np
@@ -23,6 +24,13 @@ try:
 except ImportError:
     PySpin = None
     warnings.warn("PySpin not installed. Install to use FLIR cameras.")
+
+# Largest trigger rate as a fraction of the camera's own; overlapped triggers at the limit stall it.
+_RATE_MARGIN = 0.95
+
+# Host memory for the stream's buffers, in bytes, and the fewest of them (the SDK's default).
+_STREAM_BUFFER_BYTES = 2**26
+_STREAM_BUFFER_COUNT = 10
 
 
 class FLIR(Camera):
@@ -199,6 +207,7 @@ class FLIR(Camera):
 
             # Configure frame rate, which depends on the trigger configuration above.
             self._configure_frame_rate()
+            self._configure_stream_buffers()
 
         except PySpin.SpinnakerException as ex:
             logger.warning("Failed to configure camera: %s", ex)
@@ -339,8 +348,7 @@ class FLIR(Camera):
 
         def _read_adc_depth():
             try:
-                adc_str = self.cam.AdcBitDepth.ToString()  # e.g. "Bit12"
-                adc_val = int(adc_str.replace("Bit", ""))
+                adc_val = self.get_adc_bitdepth()
                 if adc_val in (8, 10, 12):
                     return adc_val
             except Exception:
@@ -415,10 +423,14 @@ class FLIR(Camera):
 
     def _configure_frame_rate(self):
         """
-        Configure the acquisition frame rate. Called during init and after WOI changes,
-        since the maximum allowed frame rate depends on the current resolution.
+        Configure the acquisition frame rate limiter: off for a triggered camera, which
+        it could only delay, and at the maximum rate for a free-running one. Called
+        during init and after WOI, format and trigger changes, as that rate depends on them.
         """
-        triggered = self._trigger_is_software
+        try:
+            triggered = self.cam.TriggerMode.GetValue() == PySpin.TriggerMode_On
+        except PySpin.SpinnakerException:
+            triggered = False
 
         try:
             if self.cam.AcquisitionFrameRateEnable.GetAccessMode() == PySpin.RW:
@@ -433,7 +445,7 @@ class FLIR(Camera):
             pass  # Not all cameras have this node
 
         if triggered:
-            logger.debug("Frame rate limiter disabled (software-triggered).")
+            logger.debug("Frame rate limiter disabled (triggered).")
             return
 
         try:
@@ -443,6 +455,26 @@ class FLIR(Camera):
                 logger.debug("Frame rate set to %.1f Hz...", max_fps)
         except PySpin.SpinnakerException:
             pass  # Not all cameras support frame rate control
+
+    def _configure_stream_buffers(self):
+        """
+        Configure the host stream to deliver frames oldest first, from as many buffers
+        as fit a fixed amount of host memory, so that a burst of triggered frames waits
+        to be read. Called with acquisition stopped, during init and after WOI and
+        format changes, as the buffers are sized to the frame.
+        """
+        try:
+            stream = self.cam.TLStream
+            stream.StreamBufferHandlingMode.SetValue(PySpin.StreamBufferHandlingMode_OldestFirst)
+            stream.StreamBufferCountMode.SetValue(PySpin.StreamBufferCountMode_Manual)
+            pixel_bytes = 1 if self.cam.PixelFormat.GetValue() == PySpin.PixelFormat_Mono8 else 2
+            frame_bytes = pixel_bytes * self.cam.Width.GetValue() * self.cam.Height.GetValue()
+            count = max(_STREAM_BUFFER_COUNT, _STREAM_BUFFER_BYTES // frame_bytes)
+            count = min(count, stream.StreamBufferCountManual.GetMax())
+            stream.StreamBufferCountManual.SetValue(int(count))
+            logger.debug("Stream holds %s frames...", count)
+        except PySpin.SpinnakerException as ex:
+            logger.debug("Stream buffers not configured: %s", ex)
 
     ### Property Configuration ###
 
@@ -539,25 +571,137 @@ class FLIR(Camera):
 
         return properties if not verbose else None
 
-    def set_trigger_overlap(self, on=False):
+    def set_adc_bitdepth(self, bitdepth, pixel_bitdepth=None):
         """
-        Set whether a trigger may start an exposure while the previous frame reads out
-        (``TriggerOverlap``), for the highest frame rate under an external trigger.
+        Set the digitization bitdepth and the pixel format which delivers it, updating
+        :attr:`bitdepth` and :attr:`dtype`.
+
+        Parameters
+        ----------
+        bitdepth : int
+            Desired digitization bitdepth: 8, 10 or 12.
+        pixel_bitdepth : int OR None
+            Bitdepth of the pixels delivered, which becomes :attr:`bitdepth`: ``8``
+            delivers 8-bit pixels from a deeper digitization. If ``None``, the
+            digitization bitdepth.
+        """
+        bitdepth = int(bitdepth)
+        pixel_bitdepth = bitdepth if pixel_bitdepth is None else int(pixel_bitdepth)
+        if bitdepth not in (8, 10, 12) or pixel_bitdepth not in (8, bitdepth):
+            raise ValueError(
+                f"Unsupported bitdepth {bitdepth} with {pixel_bitdepth}-bit pixels. Choose "
+                "a digitization of 8, 10 or 12 bits, delivered as it is or as 8-bit pixels."
+            )
+        mono8 = pixel_bitdepth == 8
+
+        streaming = self.cam.IsStreaming()
+        if streaming:
+            self.cam.EndAcquisition()
+        try:
+            self.cam.PixelFormat.SetValue(
+                PySpin.PixelFormat_Mono8 if mono8 else PySpin.PixelFormat_Mono16
+            )
+            self.cam.AdcBitDepth.SetValue(getattr(PySpin, f"AdcBitDepth_Bit{bitdepth}"))
+            self._configure_frame_rate()
+            self._configure_stream_buffers()
+        finally:
+            if streaming:
+                self.cam.BeginAcquisition()
+
+        self.bitdepth = pixel_bitdepth
+        self.dtype = np.dtype(np.uint8 if mono8 else np.uint16)
+        self.get_exposure()
+
+    def get_adc_bitdepth(self):
+        """
+        Get the digitization bitdepth.
+
+        Returns
+        -------
+        int
+            The digitization bitdepth.
+        """
+        return int(self.cam.AdcBitDepth.ToString().replace("Bit", ""))
+
+    def set_input_trigger(self, on=False, line="Line2", edge="rising", delay_s=0, overlap=False):
+        r"""
+        Configures the input trigger: each edge on an input line starts one exposure.
+        ``on=False`` restores the software trigger, where each capture requests its own
+        exposure, ignoring the other arguments.
+
+        While enabled, :meth:`get_image` and :meth:`get_images` return the triggered
+        frames in order and try once, and :meth:`flush` discards the frames which have
+        arrived.
 
         Caution
         ~~~~~~~
-        Keep the trigger a few percent below ``cam.AcquisitionResultingFrameRate``.
-        Overlapped triggers at that limit can stop the camera from delivering frames
-        until it is reset (``cam.DeviceReset``).
+        Keep the period of the triggers at or above :meth:`get_exposure_period`. Triggers at
+        the camera's limit are dropped and, with ``overlap``, can stop the camera from
+        delivering frames until it is reset (``cam.DeviceReset``).
 
         Parameters
         ----------
         on : bool
-            Whether to allow the overlap.
+            Whether to enable the input trigger.
+        line : str
+            The input line which carries the trigger, such as ``"Line2"``. It is made
+            an input and not inverted.
+        edge : str
+            ``"rising"`` or ``"falling"``: the edge that triggers.
+        delay_s : float
+            Delay from the edge to the start of the exposure, in seconds, such as the
+            time which the triggering SLM takes to settle. Raised to the shortest delay
+            which the camera supports.
+        overlap : bool
+            Whether a trigger may start an exposure while the previous frame reads out
+            (``TriggerOverlap``), for the highest frame rate.
         """
-        self.cam.TriggerOverlap.SetValue(
-            PySpin.TriggerOverlap_ReadOut if on else PySpin.TriggerOverlap_Off
-        )
+        values = {"rising": "RisingEdge", "falling": "FallingEdge"}
+        if edge not in values:
+            raise ValueError(f"Unknown edge '{edge}'. Valid: {list(values)}")
+        if on and not hasattr(PySpin, f"TriggerSource_{line}"):
+            raise ValueError(f"Unknown line '{line}'.")
+
+        cam = self.cam
+        streaming = cam.IsStreaming()
+        if streaming:
+            cam.EndAcquisition()
+        try:
+            cam.TriggerMode.SetValue(PySpin.TriggerMode_Off)
+            if on:
+                cam.TriggerSource.SetValue(getattr(PySpin, f"TriggerSource_{line}"))
+                cam.TriggerActivation.SetValue(getattr(PySpin, f"TriggerActivation_{values[edge]}"))
+                cam.LineSelector.SetValue(getattr(PySpin, f"LineSelector_{line}"))
+                if cam.LineMode.GetAccessMode() == PySpin.RW:
+                    cam.LineMode.SetValue(PySpin.LineMode_Input)
+                if cam.LineInverter.GetAccessMode() == PySpin.RW:
+                    cam.LineInverter.SetValue(False)
+            else:
+                cam.TriggerSource.SetValue(PySpin.TriggerSource_Software)
+            cam.TriggerOverlap.SetValue(
+                PySpin.TriggerOverlap_ReadOut if on and overlap else PySpin.TriggerOverlap_Off
+            )
+            delay_us = float(delay_s) * 1e6 if on else 0
+            cam.TriggerDelay.SetValue(max(cam.TriggerDelay.GetMin(), delay_us))
+            cam.TriggerMode.SetValue(PySpin.TriggerMode_On)
+
+            self._input_trigger = bool(on)
+            self._trigger_is_software = not on
+            self._configure_frame_rate()
+        finally:
+            if streaming:
+                cam.BeginAcquisition()
+
+    def get_exposure_period(self):
+        """
+        Shortest period between exposures which the camera sustains at its present window,
+        format, exposure and trigger delay, in seconds, with a margin above its limit.
+        See :meth:`.Camera.get_exposure_period`.
+        """
+        busy_s = (self.cam.TriggerDelay.GetValue() + self.cam.ExposureTime.GetValue()) / 1e6
+        period_s = 1 / self.cam.AcquisitionResultingFrameRate.GetValue()
+
+        return max(period_s, busy_s) / _RATE_MARGIN
 
     def _get_exposure_hw(self):
         """See :meth:`.Camera._get_exposure_hw`."""
@@ -614,6 +758,7 @@ class FLIR(Camera):
             if self.cam.OffsetY.GetAccessMode() == PySpin.RW:
                 self.cam.OffsetY.SetValue(y)
             self._configure_frame_rate()
+            self._configure_stream_buffers()
         except PySpin.SpinnakerException as ex:
             raise RuntimeError(f"Failed to set WOI: {ex}") from ex
 
@@ -684,6 +829,10 @@ class FLIR(Camera):
         timeout_s : float
             Timeout in seconds.
         """
+        return self._get_frame(timeout_s)[0]
+
+    def _get_frame(self, timeout_s):
+        """The next frame, as for :meth:`_get_image_hw`, and its count among the camera's frames."""
         try:
             # Only fire software trigger if in software trigger mode; an externally
             # triggered camera must not be force-triggered here.
@@ -701,6 +850,7 @@ class FLIR(Camera):
 
             # Get numpy array from image
             image_data = np.copy(frame.GetNDArray())
+            frame_id = frame.GetFrameID()
 
             # Release frame to free buffer
             frame.Release()
@@ -711,15 +861,54 @@ class FLIR(Camera):
             if image_data.dtype == np.uint16 and self.bitdepth < 16:
                 image_data = np.right_shift(image_data, 16 - self.bitdepth)
 
-            return image_data
+            return image_data, frame_id
 
         except PySpin.SpinnakerException as ex:
             raise RuntimeError(f"Camera acquisition failed: {ex}") from ex
 
+    def _get_images_hw(self, image_count, timeout_s, out=None):
+        """
+        See :meth:`.Camera._get_images_hw`. Under an input trigger, the stack is of
+        consecutive frames of the camera.
+
+        Raises
+        ------
+        RuntimeError
+            Under an input trigger, if a frame does not arrive, arrives incomplete, or
+            follows a frame which the stream lost.
+        """
+        if not self._input_trigger:
+            return super()._get_images_hw(image_count, timeout_s, out)
+
+        out = self._get_out((image_count, *self._hw_image_shape), out)
+        previous = None
+        for i in range(image_count):
+            try:
+                (out[i], frame_id) = self._get_frame(timeout_s)
+            except RuntimeError as error:
+                raise RuntimeError(f"Image {i} of {image_count}: {error}") from error
+            if previous is not None and frame_id != previous + 1:
+                raise RuntimeError(
+                    f"Image {i} of {image_count} follows {frame_id - previous - 1} lost frames."
+                )
+            previous = frame_id
+
+        return out
+
     def flush(self, timeout_s=1):
         """
         See :meth:`.Camera.flush`. A software-triggered camera exposes each frame on
-        request, so it has no stale frames to flush.
+        request, so it has no stale frames to flush. Under an input trigger, frames are
+        discarded until none arrives within an exposure period (:meth:`get_exposure_period`), for at
+        most ``timeout_s``.
         """
-        if not self._trigger_is_software:
+        if self._input_trigger:
+            wait_ms = int(np.ceil(self.get_exposure_period() * 1e3))
+            deadline = time.perf_counter() + timeout_s
+            while time.perf_counter() < deadline:
+                try:
+                    self.cam.GetNextImage(wait_ms).Release()
+                except PySpin.SpinnakerException:
+                    break
+        elif not self._trigger_is_software:
             super().flush(timeout_s=timeout_s)

@@ -8,6 +8,7 @@ import numpy as np
 
 from slmsuite.hardware.slms.slm import SLM
 from slmsuite.holography.toolbox import window_extent, window_slice
+from slmsuite.misc.xp import as_backend
 
 
 class SegmentedSLM(SLM):
@@ -117,6 +118,10 @@ class SegmentedSLM(SLM):
         self.frame_memory = parent.frame_memory
         self.frame_count = parent.frame_count
 
+        # Writes take the keywords of the parent's hooks.
+        self._set_phase_hw_block = parent._set_phase_hw_block
+        self._set_phase_hw_execute = parent._set_phase_hw_execute
+
         # Load source data from the parent SLM when available.
         for key in ("amplitude", "phase"):
             if key in self.parent.source:
@@ -157,6 +162,7 @@ class SegmentedSLM(SLM):
         self,
         display,
         refresh=None,
+        **kwargs,
     ):
         """
         Overwrites the phase data in the parent SLM's display
@@ -170,8 +176,14 @@ class SegmentedSLM(SLM):
             Whether to update the full parent SLM.
             If ``None``, uses the value of ``self.refresh``, which is ``True``
             for the final segment of a segmented SLM by default.
+        **kwargs
+            Passed to the parent SLM's :meth:`.SLM._set_phase_hw` when it is updated,
+            in the parent's terms (e.g. ``block``).
         """
-        # Update the parent SLM's display and phase data.
+        # Update the parent SLM's display and phase data, once both hold their last writes.
+        self._realize()
+        self.parent._realize()
+        display = as_backend(display, self.xp)
         if self.subwindow is None:  # Rectangular window case
             self.parent._display[tuple(self.extent_slice)] = display
             if self._phase is not None:
@@ -187,7 +199,7 @@ class SegmentedSLM(SLM):
         if refresh is None:
             refresh = self.refresh
         if refresh:
-            self.parent._set_phase_hw(self.parent._display)
+            self.parent._set_phase_hw(self.parent._display, **kwargs)
             self.parent._memory_displayed = False
 
     def _set_frame_hw(self, display, frame):
@@ -201,8 +213,10 @@ class SegmentedSLM(SLM):
 
     def _set_frames_hw(self, displays, frames):
         """Stores several frames as :meth:`_set_frame_hw` does. See :meth:`.SLM._set_frames_hw`."""
+        self.parent._realize()
         fulls = []
         for display in displays:
+            display = as_backend(display, self.xp)
             full = self.parent._display.copy()
             if self.subwindow is None:
                 full[tuple(self.extent_slice)] = display
@@ -219,9 +233,12 @@ class SegmentedSLM(SLM):
     def _memory_displayed(self, value):
         pass
 
-    def _set_phase_frame_hw(self, frame, repeat=1, refresh=None):
-        """Displays frames of the parent SLM's frame memory. See :meth:`.SLM._set_phase_frame_hw`."""
-        self.parent._set_phase_frame_hw(frame, repeat)
+    def _set_phase_frame_hw(self, frame, repeat=1, refresh=None, **kwargs):
+        """
+        Displays frames of the parent SLM's frame memory, passing ``**kwargs`` to the
+        parent's hook. See :meth:`.SLM._set_phase_frame_hw`.
+        """
+        self.parent._set_phase_frame_hw(frame, repeat, **kwargs)
         self.parent._memory_displayed = True
 
     def set_input_trigger(self, on: bool = False):

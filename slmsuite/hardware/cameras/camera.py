@@ -52,7 +52,8 @@ class Camera(_Common, ABC):
         If the camera returns an error or exceeds a timeout,
         try again for a total of ``capture_attempts`` attempts.
         This is useful for resilience against errors that happen with low probability.
-        Defaults to 5.
+        Defaults to 5. A camera under an input trigger (:meth:`set_input_trigger`) tries
+        once, as a second attempt would return the frame of a later trigger.
     transform : callable
         Orientation transform (:class:`~slmsuite.holography.analysis.OrientationTransform`)
         of flips and 90 degree rotations, applied to raw camera frames before they are
@@ -196,6 +197,7 @@ class Camera(_Common, ABC):
         self.averaging = self._parse_averaging(averaging, preserve_none=True)
         self.hdr = self._parse_hdr(hdr, preserve_none=True)
         self._flush_iterations = 2  # Hidden variable: how many frames to capture for a flush.
+        self._input_trigger = False  # Whether an external signal starts each exposure.
 
         # Initialize the common hardware attributes.
         _Common.__init__(
@@ -763,6 +765,19 @@ class Camera(_Common, ABC):
         """
         raise NotImplementedError(f"Camera {self.name} has not implemented _set_exposure_hw")
 
+    def get_exposure_period(self):
+        """
+        **(Not supported by this camera.)**
+        Reads the shortest period between exposures which the camera sustains, at its
+        present window and exposure, from the hardware.
+
+        Returns
+        -------
+        float
+            Period in seconds.
+        """
+        raise NotImplementedError("This camera does not support exposure timing.")
+
     # Parsers for imaging settings.
 
     def _parse_averaging(self, averaging=None, preserve_none=False):
@@ -1035,10 +1050,10 @@ class Camera(_Common, ABC):
         """
         Wraps :meth:`._get_image_hw()` with error tolerance and color handling.
 
-        Retries the capture up to :attr:`capture_attempts` times, warning on intermediate
-        failures and re-raising the last error if every attempt fails. Color frames
-        (shape ``(height, width, channels)``) are reduced to grayscale via
-        :meth:`._parse_color_image()`.
+        Retries the capture up to :attr:`capture_attempts` times, or tries once under an
+        input trigger, warning on intermediate failures and re-raising the last error if
+        every attempt fails. Color frames (shape ``(height, width, channels)``) are
+        reduced to grayscale via :meth:`._parse_color_image()`.
 
         Parameters
         ----------
@@ -1054,7 +1069,7 @@ class Camera(_Common, ABC):
         failures = 0
         get = kwargs.pop("get", True)
 
-        for _ in range(self.capture_attempts):
+        for _ in range(1 if self._input_trigger else self.capture_attempts):
             try:
                 raw = self._get_image_hw(*args, **kwargs)
                 if not get:
@@ -1090,10 +1105,10 @@ class Camera(_Common, ABC):
         """
         Wraps :meth:`._get_images_hw()` with error tolerance and color handling.
 
-        Retries the capture up to :attr:`capture_attempts` times, warning on intermediate
-        failures and re-raising the last error if every attempt fails. Color stacks
-        (shape ``(image_count, height, width, channels)``) are reduced to grayscale via
-        :meth:`._parse_color_image()`.
+        Retries the capture up to :attr:`capture_attempts` times, or tries once under an
+        input trigger, warning on intermediate failures and re-raising the last error if
+        every attempt fails. Color stacks (shape ``(image_count, height, width, channels)``)
+        are reduced to grayscale via :meth:`._parse_color_image()`.
 
         Parameters
         ----------
@@ -1109,7 +1124,7 @@ class Camera(_Common, ABC):
         failures = 0
         get = kwargs.pop("get", True)
 
-        for _ in range(self.capture_attempts):
+        for _ in range(1 if self._input_trigger else self.capture_attempts):
             try:
                 raw = self._get_images_hw(*args, **kwargs)
                 imgs = as_numpy(raw) if get else raw
@@ -1377,6 +1392,23 @@ class Camera(_Common, ABC):
         """
         for _ in range(self._flush_iterations):
             self._get_image_hw_tolerant(timeout_s=timeout_s + self.exposure_s)
+
+    # Triggering
+
+    def set_input_trigger(self, on: bool = False):
+        r"""
+        **(Not supported by this camera.)**
+        Configures the input trigger of the camera, where an external electronic signal
+        starts each exposure, such as the output trigger of an SLM
+        (:meth:`~slmsuite.hardware.slms.slm.SLM.set_output_trigger`).
+
+        Parameters
+        ----------
+        on : bool
+            Subclasses *must* support a boolean configuration argument, but can
+            also accept other datatypes or parameters as needed.
+        """
+        raise NotImplementedError("This camera does not support input triggering.")
 
     # HDR imaging methods.
 

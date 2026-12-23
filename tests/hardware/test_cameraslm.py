@@ -4,6 +4,7 @@ Unit tests for FourierSLM and the calibrations mixed into it.
 
 import logging
 import os
+import types
 
 import cv2
 import matplotlib.pyplot as plt
@@ -252,6 +253,40 @@ class TestFourierSLM:
                 FourierSLM(slm, slm)
             with pytest.raises(ValueError, match="Expected SLM"):
                 FourierSLM(camera, camera)
+
+    def test_measure(self, fourierslm, subtests):
+        """measure() displays patterns or stored frames and returns the image of each."""
+        (slm, cam) = (fourierslm.slm, fourierslm.cam)
+        phases = [blaze(slm, vector=(k * 1e-3, 2e-3)) for k in range(1, 4)]
+        references = []
+        for phase in [None, *phases]:
+            slm.set_phase(phase)
+            references.append(cam.get_image())
+        assert not np.array_equal(references[1], references[2])
+
+        with subtests.test("a pattern returns the image of set_phase and get_image"):
+            np.testing.assert_array_equal(fourierslm.measure(phases[1]), references[2])
+            hologram = types.SimpleNamespace(get_phase=lambda: phases[2])
+            np.testing.assert_array_equal(fourierslm.measure(hologram), references[3])
+
+        with subtests.test("no pattern is the flat one"):
+            np.testing.assert_array_equal(fourierslm.measure(), references[0])
+
+        with subtests.test("a stack or a list of patterns returns a stack, in order"):
+            for stack in (slm.xp.stack(phases), phases[::-1]):
+                images = fourierslm.measure(stack)
+                assert images.shape == (3, *cam.shape)
+            np.testing.assert_array_equal(images, references[:0:-1])
+
+        with subtests.test("stored frames return their images, in order"):
+            slm.set_frame(range(3), phases)
+            np.testing.assert_array_equal(fourierslm.measure(frame=1), references[2])
+            images = fourierslm.measure(frame=[2, 0, 1])
+            np.testing.assert_array_equal(images, [references[k] for k in (3, 1, 2)])
+
+        with subtests.test("a pattern with a frame raises"):
+            with pytest.raises(ValueError, match="not both"):
+                fourierslm.measure(phases[0], frame=0)
 
     def test_fourier_calibrate(self, fourierslm, subtests):
         """Test FourierSLM.fourier_calibrate, the primary calibration of the package."""
