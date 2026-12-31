@@ -53,6 +53,7 @@ class _WavefrontCalibrationSuperpixel:
         corrected_amplitude=False,
         plot=0,
         autoexpose=False,
+        normalization_point=None,
     ):
         """
         Perform wavefront calibration by
@@ -177,6 +178,31 @@ class _WavefrontCalibrationSuperpixel:
             the calibration point, a stand-in for the brightest frame of the sweep.
             A ``float`` is passed as the ``set_fraction`` of
             :meth:`~slmsuite.hardware.cameras.camera.Camera.autoexpose()`.
+        normalization_point : (float, float) OR None
+            Position in the camera domain (``"ij"`` basis) of an additional diffraction
+            zone, used to monitor the power of the source in every image.
+            If not ``None``, one superpixel which is otherwise unused in the current
+            measurement is blazed to this point, and every image is rescaled such that
+            this superpixel appears with constant power throughout the measurement.
+            This compensates power fluctuations which are faster than the time between
+            the images of a measurement.
+            The point must be at least a window
+            (see :meth:`wavefront_calibration_superpixel_window`) away from the
+            ``calibration_points`` and should be far from the diffraction orders
+            of the field.
+            Defaults to ``None``, which applies no compensation.
+
+            Tip
+            ~~~
+            The diffraction pattern of a square superpixel decays slowest along the axes
+            of the SLM. Displace this point from the ``calibration_points`` along
+            *both* axes to minimize crosstalk.
+
+            Note
+            ~~~~
+            The shot and read noise of the monitored power is imparted onto the
+            measurement, so compensation is only worthwhile for a source which fluctuates
+            by more than this noise. The superpixel must not saturate the camera.
 
         Returns
         -------
@@ -244,6 +270,21 @@ class _WavefrontCalibrationSuperpixel:
 
         num_active_superpixels = int(np.sum(np.logical_not(exclude_superpixels)))
 
+        # Parse normalization_point.
+        if normalization_point is not None:
+            normalization_point = format_2vectors(normalization_point)
+            if normalization_point.shape[1] != 1:
+                raise ValueError("Expected a single normalization_point.")
+            normalization_point = np.rint(normalization_point).astype(int)
+            if not np.all(
+                analysis.take_validate(self.cam.shape, normalization_point, interference_window)
+            ):
+                raise ValueError(
+                    f"normalization_point {normalization_point.ravel()} must be within the "
+                    f"camera shape {self.cam.shape} with a margin for the window "
+                    f"{interference_window}."
+                )
+
         # Parse calibration_points.
         calibration_points = self._wavefront_calibration_points_parse(
             calibration_points,
@@ -251,6 +292,7 @@ class _WavefrontCalibrationSuperpixel:
             field_exclusion=interference_window,
             field_point=field_point,
             field_point_units=field_point_units,
+            avoid_points=normalization_point,
             plot=plot,
         )
         num_points = calibration_points.shape[1]
@@ -263,6 +305,28 @@ class _WavefrontCalibrationSuperpixel:
                 f"superpixel_size={superpixel_size}. Use smaller superpixels or fewer "
                 f"calibration_points."
             )
+
+        # All points which receive light, including the point which monitors the power.
+        lit_points = calibration_points
+        if normalization_point is not None:
+            lit_points = np.hstack((calibration_points, normalization_point))
+
+            # A superpixel must be free next to every reference and target.
+            if num_active_superpixels < 2 * num_points + 1:
+                raise ValueError(
+                    f"normalization_point needs a superpixel besides the reference and target "
+                    f"superpixels of {num_points} calibration points, but only "
+                    f"{num_active_superpixels} superpixels are active."
+                )
+
+            distance = (calibration_points - normalization_point) / format_2vectors(
+                interference_window
+            )
+            if np.any(np.sum(np.square(distance), axis=0) < 1):
+                raise ValueError(
+                    f"normalization_point {normalization_point.ravel()} is closer to a "
+                    f"calibration point than the window size {interference_window} pix."
+                )
 
         # Clean the base and field points.
         base_point = np.rint(self.kxyslm_to_ijcam([0, 0])).astype(int)
@@ -288,19 +352,20 @@ class _WavefrontCalibrationSuperpixel:
             raise RuntimeError("Fourier calibration must be done before wavefront calibration.")
         calibration_blazes = self.ijcam_to_kxyslm(calibration_points)
         reference_blazes = calibration_blazes.copy()
+        if normalization_point is not None:
+            normalization_blaze = self.ijcam_to_kxyslm(normalization_point)
+
+        # Sort the superpixels by proximity to the center of the SLM.
+        centers = (index2coord(np.arange(num_superpixels)) + 0.5) * superpixel_size
+        distance = np.sum(
+            np.square(centers - format_2vectors(self.slm.shape[::-1]) / 2),
+            axis=0,
+        )
+        central_superpixels = np.argsort(distance, kind="stable")
 
         # Set the reference superpixels to be centered on the SLM if undefined.
         if reference_superpixels is None:
-            all_superpixels = np.arange(num_superpixels)
-            centers = (index2coord(all_superpixels) + 0.5) * superpixel_size
-
-            distance = np.sum(
-                np.square(centers - format_2vectors(self.slm.shape[::-1]) / 2),
-                axis=0,
-            )
-            I = np.argsort(distance, kind="stable")
-
-            reference_superpixels = I[:num_points]
+            reference_superpixels = central_superpixels[:num_points]
         else:
             reference_superpixels = np.rint(format_2vectors(reference_superpixels)).astype(int)
             reference_superpixels = coord2index(reference_superpixels)
@@ -423,7 +488,7 @@ class _WavefrontCalibrationSuperpixel:
             order_distance_this = smallest_distance(
                 np.hstack(
                     (
-                        calibration_points,  # +1st calibration order
+                        lit_points,  # +1st calibration order
                         base_point + order * dorder,
                     )
                 ),
@@ -439,11 +504,11 @@ class _WavefrontCalibrationSuperpixel:
             )
 
         # Check proximity to -1th orders.
-        calibration_reflections = 2 * base_point - calibration_points
+        calibration_reflections = 2 * base_point - lit_points
         reflection_distance = smallest_distance(
             np.hstack(
                 (
-                    calibration_points,  # +1st calibration order
+                    lit_points,  # +1st calibration order
                     calibration_reflections,  # -1st calibration order
                 )
             ),
@@ -512,6 +577,7 @@ class _WavefrontCalibrationSuperpixel:
                     else np.copy(as_numpy(saved_source["phase"]))
                 ),
                 "scheduling": scheduling,
+                "normalization_point": normalization_point,
             }
 
             keys = [
@@ -530,6 +596,84 @@ class _WavefrontCalibrationSuperpixel:
                 calibration_dict.update(
                     {key: np.full((num_points, *slm_supershape), np.nan, dtype=np.float32)}
                 )
+
+            # State of the power monitor: the superpixel which is blazed to
+            # normalization_point, and its power in the first image of the measurement.
+            monitor = {"superpixel": None, "power": None, "seen": False, "warned": False}
+
+            def reset_monitor(occupied=()):
+                """
+                Starts a new measurement, monitored by the most central active superpixel
+                which is neither a reference nor among the ``occupied`` superpixels.
+                """
+                if normalization_point is None:
+                    return
+
+                free = np.logical_not(np.ravel(exclude_superpixels))
+                free[reference_superpixels] = False
+                occupied = np.asarray(occupied, dtype=int)
+                free[occupied[occupied != -1]] = False
+
+                monitor["superpixel"] = central_superpixels[free[central_superpixels]][0]
+                monitor["power"] = None
+
+            def imprint_monitor(matrix):
+                """Blazes the monitoring superpixel to ``normalization_point``."""
+                if normalization_point is None:
+                    return
+
+                coord = index2coord(np.array([monitor["superpixel"]])).ravel()
+                imprint(
+                    matrix,
+                    np.array([coord[0], 1, coord[1], 1]) * superpixel_size,
+                    blaze,
+                    self.slm,
+                    vector=normalization_blaze,
+                )
+
+            def normalize(img):
+                """
+                Rescales an image to the source power of the first image of the measurement.
+
+                A camera's offset does not scale with the source, so the mean of the window's
+                border is subtracted before measuring and rescaling. Some light also reaches
+                the border, but this scales with the source and thus cancels in the ratio.
+                """
+                if normalization_point is None:
+                    return img
+
+                window = analysis.take(
+                    img, normalization_point, interference_window, integrate=False
+                )[0].astype(float)
+                border = np.ones(window.shape, dtype=bool)
+                border[1:-1, 1:-1] = False
+                offset = np.mean(window[border])
+                power = np.sum(window - offset)
+
+                if not power > 0 and not monitor["seen"]:
+                    raise RuntimeError(
+                        "No power was detected at normalization_point. Check that the point is "
+                        "reachable by the SLM, or exclude dark superpixels with "
+                        "exclude_superpixels."
+                    )
+                monitor["seen"] = True
+
+                saturated = np.max(window) >= self.cam.bitresolution - 1
+                if (saturated or not power > 0) and not monitor["warned"]:
+                    monitor["warned"] = True
+                    self.logger.warning(
+                        "The source power cannot be tracked at normalization_point because the "
+                        "camera is %s there. This is only reported once.",
+                        "saturated" if saturated else "dark",
+                    )
+                if not power > 0:
+                    return img
+
+                if monitor["power"] is None:
+                    monitor["power"] = power
+
+                # Pixels below the offset must not turn negative, which the fits do not expect.
+                return np.maximum(offset + (img - offset) * (monitor["power"] / power), 0)
 
             def superpixels(
                 schedule=None,
@@ -592,12 +736,14 @@ class _WavefrontCalibrationSuperpixel:
                                 + (target_phase if np.isscalar(target_phase) else target_phase[i]),
                             )
 
+                imprint_monitor(matrix)
+
                 self.slm.set_phase(matrix, settle=True)
                 self.cam.flush()
                 if plot:
                     plt.figure(figsize=(20, 20))
                     self.slm.plot()
-                return self.cam.get_image()
+                return normalize(self.cam.get_image())
 
             def fit_phase(phases, intensities, plot_fits=False):
                 """
@@ -888,6 +1034,11 @@ class _WavefrontCalibrationSuperpixel:
                             if i == focus:
                                 focus_point = calibration_points[:, i]
 
+                    if normalization_point is not None:
+                        points.append(normalization_point.ravel())
+                        labels.append("Normalization\nPoint")
+                        colors.append("g")
+
                     # Plot points and labels.
                     wh = int(interference_window[0])
                     hh = int(interference_window[1])
@@ -1011,6 +1162,7 @@ class _WavefrontCalibrationSuperpixel:
 
             def measure(schedule, plot=False):
                 # self.cam.flush()
+                reset_monitor(schedule)
 
                 # Step 0: Measure the background.
                 if measure_background:
@@ -1197,6 +1349,11 @@ class _WavefrontCalibrationSuperpixel:
             # Expose for the brightest frame: each reference and its neighbor, in phase.
             if autoexpose:
                 matrix = blaze(self.slm, field_blaze)
+
+                # The monitoring superpixel goes first, in case a neighbor overwrites it.
+                reset_monitor()
+                imprint_monitor(matrix)
+
                 for i in range(num_points):
                     imprint(
                         matrix,
@@ -1218,7 +1375,7 @@ class _WavefrontCalibrationSuperpixel:
                     set_fraction=autoexpose,
                     window=analysis.take(
                         images=np.zeros(self.cam.shape),
-                        vectors=calibration_points,
+                        vectors=lit_points,
                         size=interference_window,
                         clip=True,
                         return_mask=True,
@@ -1228,6 +1385,7 @@ class _WavefrontCalibrationSuperpixel:
 
             # Correct the position of the reference mode(s).
             # self.cam.flush()
+            reset_monitor()
             base_image = superpixels(None, 0, None)
             plot_labeled(None, base_image, plot=plot_everything, title="Base Reference Diffraction")
             found_centers = find_centers(base_image)

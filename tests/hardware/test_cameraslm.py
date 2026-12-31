@@ -712,7 +712,7 @@ class TestFourierSLM:
 
     @pytest.mark.slow
     def test_wavefront_calibrate_superpixel(
-        self, fourierslm_calibrated, simulated_system_factory, subtests
+        self, fourierslm_calibrated, simulated_system_factory, caplog, subtests
     ):
         """Test FourierSLM.wavefront_calibrate_superpixel against a planted aberration."""
         fs = fourierslm_calibrated
@@ -843,6 +843,112 @@ class TestFourierSLM:
             assert "power" in result
             assert {k for (k, v) in fs.slm.source.items() if v is not None} == keys
             assert np.array_equal(as_numpy(fs.slm.source["phase"]), as_numpy(phase))
+
+        def calibrate_flickering(
+            sigma,
+            normalization_point,
+            phase_steps,
+            pedestal=0,
+            points=((368,), (138,)),
+            exposure=200,
+            **kwargs,
+        ):
+            """Calibrate with a source whose power jumps by ``sigma`` between images."""
+            fs_case = simulated_system_factory(
+                "matched",
+                slm_resolution=(256, 256),
+                cam_resolution=(512, 512),
+                cam_bitdepth=16,
+                source_function="gaussian2d",
+                aberration=((3, 4, 5), (1.5, -2.0, 1.0)),
+            )
+            install_ground_truth_calibration(fs_case)
+            fs_case.cam.set_exposure(exposure)
+
+            rng = np.random.default_rng(0)
+            apply_response = fs_case.cam._apply_response
+
+            def flicker(img):
+                power = np.clip(1 + sigma * rng.standard_normal(), 0.5, 1.5)
+                return apply_response(img * power) + pedestal
+
+            fs_case.cam._apply_response = flicker
+            result = fs_case.wavefront_calibrate_superpixel(
+                calibration_points=points,
+                superpixel_size=32,
+                phase_steps=phase_steps,
+                measure_background=pedestal > 0,
+                normalization_point=normalization_point,
+                plot=-1,
+                **kwargs,
+            )
+            background = np.nan_to_num(result["background"])
+            power = (result["power"] - background) / (result["normalization"] - background)
+            correction = fs_case.wavefront_calibration_superpixel_process(
+                smooth=False, remove_blaze=False, apply=False, r2_threshold=0.5
+            )
+            residual = None
+            if phase_steps is not None:
+                residual = spread(
+                    as_numpy(correction["phase"]) + as_numpy(fs_case.slm.source["phase_sim"])
+                )
+            return power, residual, result
+
+        def power_error(power, reference):
+            # The outermost superpixels are too dim to compare: they are lost in quantization.
+            bright = reference > 0.02
+            return np.sqrt(np.mean(np.square(power[bright] / reference[bright] - 1)))
+
+        monitor = (420, 330)
+        steady, steady_residual, _ = calibrate_flickering(0, None, 5)
+
+        with subtests.test("normalization_point is harmless with a steady source"):
+            power, residual, result = calibrate_flickering(0, monitor, 5)
+            assert np.array_equal(np.isnan(power), np.isnan(steady))
+            assert power_error(power, steady) < 0.01
+            assert residual == pytest.approx(steady_residual, abs=0.005)
+            np.testing.assert_array_equal(np.ravel(result["normalization_point"]), monitor)
+
+        for pedestal in (0, 300):
+            with subtests.test(f"normalization_point removes flicker, pedestal of {pedestal}"):
+                without = calibrate_flickering(0.1, None, 5, pedestal)
+                with_point = calibrate_flickering(0.1, monitor, 5, pedestal)
+                assert power_error(without[0], steady) > 0.1
+                assert power_error(with_point[0], steady) < 0.02
+                assert without[1] > 0.1
+                assert with_point[1] == pytest.approx(steady_residual, abs=0.01)
+
+        with subtests.test("normalization_point keeps the one shot fit"):
+            power, residual, _ = calibrate_flickering(0.1, monitor, 1)
+            assert power_error(power, steady) < 0.02
+            assert residual == pytest.approx(steady_residual, abs=0.01)
+
+        with subtests.test("normalization_point works at many points, with autoexposure"):
+            points = np.array([[368, 100], [138, 200]])
+            reference, _, _ = calibrate_flickering(0, None, None, points=points, autoexpose=0.5)
+            power, _, _ = calibrate_flickering(0.1, monitor, None, points=points, autoexpose=0.5)
+            assert np.array_equal(np.isnan(power), np.isnan(reference))
+            assert power_error(power, reference) < 0.03
+
+        with subtests.test("a saturated normalization_point is reported once"):
+            caplog.clear()
+            calibrate_flickering(0, monitor, None, exposure=50000)
+            assert caplog.text.count("cannot be tracked") == 1
+
+        for point, message in [
+            ((420, 5), "within the camera"),
+            ((370, 160), "closer to a calibration point"),
+            (((420, 400), (330, 330)), "single normalization_point"),
+        ]:
+            with subtests.test(f"normalization_point raises: {message}"):
+                with pytest.raises(ValueError, match=message):
+                    calibrate_flickering(0, point, None)
+
+        with subtests.test("normalization_point needs a superpixel of its own"):
+            exclude = np.ones((8, 8))
+            exclude[4, 3:5] = 0
+            with pytest.raises(ValueError, match="needs a superpixel"):
+                calibrate_flickering(0, monitor, None, exclude_superpixels=exclude)
 
         with subtests.test("requires a Fourier calibration"):
             with pytest.raises((RuntimeError, KeyError)):
